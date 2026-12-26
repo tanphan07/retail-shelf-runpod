@@ -1,4 +1,4 @@
-FROM vllm/vllm-openai:v0.23.0-x86_64
+FROM vllm/vllm-openai:v0.23.0-x86_64-cu129
 
 WORKDIR /app
 

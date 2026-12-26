@@ -7,6 +7,7 @@ import io
 import os
 import re
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ PROCESSOR = None
 VLLM_ENGINE = None
 SIGLIP_PROC = None
 SIGLIP_MODEL = None
+BOOT_ERROR: str | None = None
+BOOT_INFO: dict[str, Any] = {}
 
 
 def _ensure_model(repo_id: str, folder_name: str) -> str:
@@ -84,31 +87,46 @@ def _ensure_model(repo_id: str, folder_name: str) -> str:
 
 def init_models() -> None:
     """Initialize vLLM and SigLIP2 strictly inside __main__ (safe with vLLM spawn multiprocessing)."""
-    global PROCESSOR, VLLM_ENGINE, SIGLIP_PROC, SIGLIP_MODEL
-    wevis_path = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
-    siglip_path = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
+    global PROCESSOR, VLLM_ENGINE, SIGLIP_PROC, SIGLIP_MODEL, BOOT_ERROR, BOOT_INFO
+    try:
+        t_all = time.perf_counter()
+        wevis_path = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
+        siglip_path = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
 
-    print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path}", flush=True)
-    t0 = time.perf_counter()
-    PROCESSOR = AutoProcessor.from_pretrained(
-        wevis_path, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
-    )
-    VLLM_ENGINE = LLM(
-        model=wevis_path,
-        tokenizer=wevis_path,
-        dtype="bfloat16",
-        gpu_memory_utilization=GPU_MEM_UTIL,
-        max_model_len=8192,
-        limit_mm_per_prompt={"image": 1},
-        enable_prefix_caching=False,
-        trust_remote_code=True,
-    )
-    print(f"[BOOT] vLLM ready in {time.perf_counter() - t0:.2f}s", flush=True)
+        print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path}", flush=True)
+        t0 = time.perf_counter()
+        PROCESSOR = AutoProcessor.from_pretrained(
+            wevis_path, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
+        )
+        VLLM_ENGINE = LLM(
+            model=wevis_path,
+            tokenizer=wevis_path,
+            dtype="bfloat16",
+            gpu_memory_utilization=GPU_MEM_UTIL,
+            max_model_len=8192,
+            limit_mm_per_prompt={"image": 1},
+            enable_prefix_caching=False,
+            trust_remote_code=True,
+        )
+        vllm_s = round(time.perf_counter() - t0, 2)
+        print(f"[BOOT] vLLM ready in {vllm_s}s", flush=True)
 
-    t1 = time.perf_counter()
-    SIGLIP_PROC = AutoImageProcessor.from_pretrained(siglip_path)
-    SIGLIP_MODEL = AutoModel.from_pretrained(siglip_path, dtype=torch.bfloat16).to("cuda").eval()
-    print(f"[BOOT] SigLIP2 ready in {time.perf_counter() - t1:.2f}s", flush=True)
+        t1 = time.perf_counter()
+        SIGLIP_PROC = AutoImageProcessor.from_pretrained(siglip_path)
+        SIGLIP_MODEL = AutoModel.from_pretrained(siglip_path, dtype=torch.bfloat16).to("cuda").eval()
+        siglip_s = round(time.perf_counter() - t1, 2)
+        print(f"[BOOT] SigLIP2 ready in {siglip_s}s", flush=True)
+
+        BOOT_INFO = {
+            "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+            "wevis_path": wevis_path,
+            "vllm_boot_s": vllm_s,
+            "siglip_boot_s": siglip_s,
+            "total_boot_s": round(time.perf_counter() - t_all, 2),
+        }
+    except Exception:
+        BOOT_ERROR = traceback.format_exc()
+        print(f"[BOOT ERROR]\n{BOOT_ERROR}", flush=True)
 
 
 def _load_image(inp: dict[str, Any], max_side: int = 1600) -> Image.Image:
@@ -193,6 +211,8 @@ def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 64) -> n
 
 
 def handler(job: dict[str, Any]) -> dict[str, Any]:
+    if BOOT_ERROR is not None:
+        return {"error": "boot_failed", "traceback": BOOT_ERROR}
     t_total = time.perf_counter()
     inp = job.get("input") or {}
     mode = str(inp.get("mode", "detect_all")).lower()
@@ -256,6 +276,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             result["embeddings"] = np.round(embs, 5).tolist()
 
     result["total_ms"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+    result["boot_info"] = BOOT_INFO
     return result
 
 
