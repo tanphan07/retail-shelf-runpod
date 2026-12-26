@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from PIL import Image
 from qwen_vl_utils.vision_process import process_vision_info
-from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+from transformers import AutoProcessor, Qwen3VLForConditionalGeneration, Qwen3VLModel
 from vllm import LLM, SamplingParams
 
 VOLUME_ROOT = Path("/runpod-volume")
@@ -164,8 +164,113 @@ def _ensure_lora(url: str, folder_name: str) -> str | None:
     return _find_adapter_dir()
 
 
+def _load_or_build_merged_embedder(emb_path: str, lora_dir: str | None) -> tuple[Any, str, float]:
+    """Load pre-merged embedder directly to GPU if cached on volume; otherwise merge once & cache."""
+    if not lora_dir:
+        full_emb = Qwen3VLForConditionalGeneration.from_pretrained(
+            emb_path, dtype=torch.bfloat16, low_cpu_mem_usage=True
+        )
+        emb = full_emb.model.to("cuda").eval()
+        del full_emb
+        return emb, "base", 0.0
+
+    merged_name = f"Qwen3-VL-Embedding-2B-{EMBED_LORA_NAME}-merged"
+    merged_dir = MODEL_ROOT / merged_name
+    marker = merged_dir / ".merge_complete"
+
+    def _load_cached() -> tuple[Any, str, float]:
+        emb, info = Qwen3VLModel.from_pretrained(
+            str(merged_dir),
+            dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            device_map={"": 0},
+            output_loading_info=True,
+        )
+        if info.get("missing_keys"):
+            raise RuntimeError(f"Merged cache missing keys: {info['missing_keys'][:8]}")
+        meta_delta = 0.0
+        for line in marker.read_text().splitlines():
+            if line.startswith("delta="):
+                meta_delta = float(line.split("=", 1)[1])
+        return emb.eval(), "merged_cache", meta_delta
+
+    if VOLUME_ROOT.is_dir() and marker.is_file():
+        print(f"[BOOT] Fast-loading pre-merged embedder from {merged_dir} -> cuda:0 ...", flush=True)
+        return _load_cached()
+
+    lock_dir = MODEL_ROOT / f".{merged_name}.lockdir"
+    have_lock = False
+    if VOLUME_ROOT.is_dir():
+        MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+        waited = 0.0
+        while True:
+            if marker.is_file():
+                print(f"[BOOT] Fast-loading pre-merged embedder (built by peer) from {merged_dir} ...", flush=True)
+                return _load_cached()
+            try:
+                os.mkdir(lock_dir)
+                have_lock = True
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock_dir.stat().st_mtime > 300:
+                        lock_dir.rmdir()
+                        continue
+                except OSError:
+                    pass
+                time.sleep(2.0)
+                waited += 2.0
+                if waited > 300:
+                    break
+
+    try:
+        if VOLUME_ROOT.is_dir() and marker.is_file():
+            return _load_cached()
+
+        from peft import PeftModel
+
+        full_emb = Qwen3VLForConditionalGeneration.from_pretrained(
+            emb_path, dtype=torch.bfloat16, low_cpu_mem_usage=True
+        )
+        emb_base = full_emb.model
+        del full_emb
+
+        w_ref = emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float().clone()
+        emb_base = PeftModel.from_pretrained(emb_base, lora_dir).merge_and_unload()
+        lora_delta = float(
+            (emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float() - w_ref).abs().max().item()
+        )
+        del w_ref
+        if lora_delta <= 1e-6:
+            raise RuntimeError(f"LoRA merge had zero effect (delta={lora_delta}) from {lora_dir}")
+        print(f"[BOOT] Merged LoRA {EMBED_LORA_NAME} (max_delta={lora_delta:.5f})", flush=True)
+
+        source = "fresh_merge"
+        if VOLUME_ROOT.is_dir() and have_lock and shutil.disk_usage(MODEL_ROOT).free >= 6 * 1024**3:
+            t_save = time.perf_counter()
+            tmp_dir = MODEL_ROOT / f".{merged_name}.tmp"
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            emb_base.save_pretrained(str(tmp_dir), safe_serialization=True, max_shard_size="2GB")
+            if merged_dir.exists():
+                shutil.rmtree(merged_dir)
+            tmp_dir.rename(merged_dir)
+            marker.write_text(f"url={EMBED_LORA_URL}\ndelta={lora_delta:.6f}\n")
+            source = "fresh_merge_saved"
+            print(f"[BOOT] Cached pre-merged embedder -> {merged_dir} in {time.perf_counter() - t_save:.1f}s", flush=True)
+
+        return emb_base.to("cuda").eval(), source, lora_delta
+    finally:
+        if have_lock:
+            try:
+                lock_dir.rmdir()
+            except OSError:
+                pass
+
+
 def init_models() -> None:
-    """Initialize vLLM and Qwen3-VL-Embedding-2B (+ merged retail LoRA) strictly inside __main__."""
+    """Initialize vLLM and Qwen3-VL-Embedding-2B (+ pre-merged retail LoRA) strictly inside __main__."""
     global PROCESSOR, VLLM_ENGINE, EMB_PROC, EMB_MODEL, BOOT_ERROR, BOOT_INFO
     try:
         t_all = time.perf_counter()
@@ -195,32 +300,17 @@ def init_models() -> None:
         print(f"[BOOT] Loading Qwen3-VL-Embedding-2B from: {emb_path} (lora={lora_dir})", flush=True)
         t1 = time.perf_counter()
         EMB_PROC = AutoProcessor.from_pretrained(emb_path, padding_side="right")
-        full_emb = Qwen3VLForConditionalGeneration.from_pretrained(emb_path, dtype=torch.bfloat16)
-        emb_base = full_emb.model
-        del full_emb
-        lora_delta = 0.0
-        if lora_dir:
-            from peft import PeftModel
-
-            w_ref = emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float().clone()
-            emb_base = PeftModel.from_pretrained(emb_base, lora_dir).merge_and_unload()
-            lora_delta = float(
-                (emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float() - w_ref).abs().max().item()
-            )
-            del w_ref
-            if lora_delta <= 1e-6:
-                raise RuntimeError(f"LoRA merge had zero effect (delta={lora_delta}) from {lora_dir}")
-            print(f"[BOOT] Merged LoRA {EMBED_LORA_NAME} (max_delta={lora_delta:.5f})", flush=True)
-        EMB_MODEL = emb_base.to("cuda").eval()
+        EMB_MODEL, embed_source, lora_delta = _load_or_build_merged_embedder(emb_path, lora_dir)
         gc.collect()
         emb_s = round(time.perf_counter() - t1, 2)
-        print(f"[BOOT] Qwen3-VL-Embedding-2B ready in {emb_s}s", flush=True)
+        print(f"[BOOT] Qwen3-VL-Embedding-2B ready ({embed_source}) in {emb_s}s", flush=True)
 
         BOOT_INFO = {
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
             "wevis_path": wevis_path,
             "embed_model": EMBED_REPO,
             "embed_lora": EMBED_LORA_NAME if lora_dir else None,
+            "embed_source": embed_source,
             "embed_lora_delta": round(lora_delta, 5),
             "embed_dim": EMB_DIM,
             "enforce_eager": ENFORCE_EAGER,
