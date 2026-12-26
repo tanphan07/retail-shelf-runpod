@@ -1,0 +1,236 @@
+"""RunPod Serverless Worker: WeVisOne-VL-4B (vLLM) + SigLIP 2-Base (BF16) for Retail Shelf Auditing."""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import io
+import os
+import re
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import runpod
+import torch
+import torch.nn.functional as F
+from huggingface_hub import snapshot_download
+from PIL import Image
+from transformers import AutoImageProcessor, AutoModel, AutoProcessor
+from vllm import LLM, SamplingParams
+
+VOLUME_ROOT = Path("/runpod-volume")
+MODEL_ROOT = Path(os.environ.get("MODEL_ROOT", str(VOLUME_ROOT / "models")))
+WEVIS_REPO = os.environ.get("WEVIS_MODEL_ID", "tencent/WeVisOne-VL-4B")
+SIGLIP_REPO = os.environ.get("SIGLIP_MODEL_ID", "google/siglip2-base-patch16-256")
+MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
+MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
+GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.72"))
+
+
+def _ensure_model(repo_id: str, folder_name: str) -> str:
+    if not VOLUME_ROOT.is_dir():
+        return repo_id
+    target = MODEL_ROOT / folder_name
+    marker = target / ".download_complete"
+    if marker.is_file():
+        return str(target)
+    MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+    lock_path = MODEL_ROOT / f".{folder_name}.lock"
+    with open(lock_path, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        if not marker.is_file():
+            print(f"[BOOT] Caching {repo_id} -> {target} ...", flush=True)
+            t = time.perf_counter()
+            snapshot_download(repo_id=repo_id, local_dir=str(target))
+            marker.write_text("ok\n")
+            print(f"[BOOT] Cached {repo_id} in {time.perf_counter() - t:.1f}s", flush=True)
+    return str(target)
+
+
+WEVIS_PATH = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
+SIGLIP_PATH = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
+
+REF_RE = re.compile(
+    r"<ref>(.*?)</ref>\s*<box>(.*?)(?:</box>|<ref>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Global warm initialization (executed once when Serverless worker boots)
+# ---------------------------------------------------------------------------
+print(f"[BOOT] Loading WeVisOne-VL vLLM from: {WEVIS_PATH}", flush=True)
+_t0 = time.perf_counter()
+PROCESSOR = AutoProcessor.from_pretrained(
+    WEVIS_PATH, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
+)
+VLLM_ENGINE = LLM(
+    model=WEVIS_PATH,
+    tokenizer=WEVIS_PATH,
+    dtype="bfloat16",
+    gpu_memory_utilization=GPU_MEM_UTIL,
+    max_model_len=8192,
+    limit_mm_per_prompt={"image": 1},
+    enable_prefix_caching=False,
+    trust_remote_code=True,
+)
+print(f"[BOOT] vLLM ready in {time.perf_counter() - _t0:.2f}s", flush=True)
+
+_t1 = time.perf_counter()
+SIGLIP_PROC = AutoImageProcessor.from_pretrained(SIGLIP_PATH)
+SIGLIP_MODEL = AutoModel.from_pretrained(SIGLIP_PATH, dtype=torch.bfloat16).to("cuda").eval()
+print(f"[BOOT] SigLIP2 ready in {time.perf_counter() - _t1:.2f}s", flush=True)
+
+
+def _load_image(inp: dict[str, Any], max_side: int = 1600) -> Image.Image:
+    if inp.get("image_base64"):
+        raw = base64.b64decode(inp["image_base64"])
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+    elif inp.get("image_url"):
+        req = urllib.request.Request(inp["image_url"], headers={"User-Agent": "RetailShelfWorker/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            img = Image.open(io.BytesIO(r.read())).convert("RGB")
+    else:
+        raise ValueError("Provide either 'image_base64' or 'image_url'.")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return img
+
+
+def _build_prompt(mode: str, query: str) -> str:
+    q = (query or "product").strip()
+    if mode == "referring":
+        phrase = q if q[-1] in ".?!" else q + "."
+        return f"Locate the instances that match the following description: {phrase}"
+    return f"Locate all the instances that match the following description: {q}."
+
+
+def _parse_boxes(text: str, w: int, h: int) -> np.ndarray:
+    text = (text or "").split("<|im_end|>", 1)[0]
+    boxes = []
+    for _, body in REF_RE.findall(text):
+        for seg in body.split(","):
+            vals = [int(v) for v in re.findall(r"<(\d{1,4})>", seg)]
+            for i in range(0, len(vals) - 3, 4):
+                x1, y1, x2, y2 = vals[i : i + 4]
+                if x2 > x1 and y2 > y1:
+                    boxes.append([x1 / 1000.0 * w, y1 / 1000.0 * h, x2 / 1000.0 * w, y2 / 1000.0 * h])
+    return np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+
+
+def _nms_and_ios(boxes: np.ndarray, iou_thr: float = 0.50, ios_thr: float = 0.85) -> np.ndarray:
+    if len(boxes) <= 1:
+        return boxes
+    areas = np.maximum(0.0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0.0, boxes[:, 3] - boxes[:, 1])
+    order = np.argsort(-areas)
+    boxes, areas = boxes[order], areas[order]
+    kept: list[int] = []
+    for i in range(len(boxes)):
+        sup = False
+        for j in kept:
+            ix1, iy1 = max(boxes[i, 0], boxes[j, 0]), max(boxes[i, 1], boxes[j, 1])
+            ix2, iy2 = min(boxes[i, 2], boxes[j, 2]), min(boxes[i, 3], boxes[j, 3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            union = areas[i] + areas[j] - inter
+            min_a = min(areas[i], areas[j])
+            if (union > 0 and inter / union >= iou_thr) or (min_a > 0 and inter / min_a >= ios_thr):
+                sup = True
+                break
+        if not sup:
+            kept.append(i)
+    return boxes[kept]
+
+
+@torch.inference_mode()
+def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 64) -> np.ndarray:
+    if len(boxes) == 0:
+        return np.zeros((0, 768), dtype=np.float32)
+    w, h = img.size
+    crops = []
+    for x1, y1, x2, y2 in boxes:
+        cx1, cy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+        cx2, cy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+        if cx2 - cx1 < 2 or cy2 - cy1 < 2:
+            crops.append(Image.new("RGB", (16, 16)))
+        else:
+            crops.append(img.crop((cx1, cy1, cx2, cy2)))
+    feats = []
+    for i in range(0, len(crops), batch_size):
+        inp = SIGLIP_PROC(images=crops[i : i + batch_size], return_tensors="pt")
+        pv = inp["pixel_values"].to("cuda", dtype=torch.bfloat16)
+        emb = SIGLIP_MODEL.get_image_features(pixel_values=pv)
+        feats.append(F.normalize(emb.float(), dim=-1).cpu().numpy())
+    return np.concatenate(feats, axis=0)
+
+
+def handler(job: dict[str, Any]) -> dict[str, Any]:
+    t_total = time.perf_counter()
+    inp = job.get("input") or {}
+    mode = str(inp.get("mode", "detect_all")).lower()
+    query = str(inp.get("query", "product"))
+    max_new_tokens = int(inp.get("max_new_tokens", 3072))
+    return_embeddings = bool(inp.get("return_embeddings", mode == "detect_and_embed"))
+
+    img = _load_image(inp, max_side=int(inp.get("max_side", 1600)))
+    w, h = img.size
+
+    prompt_text = _build_prompt(mode, query)
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt_text}]},
+    ]
+    chat_prompt = PROCESSOR.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+    t_det = time.perf_counter()
+    sampling = SamplingParams(temperature=0.0, max_tokens=max_new_tokens, repetition_penalty=1.05)
+    outputs = VLLM_ENGINE.generate(
+        [{"prompt": chat_prompt, "multi_modal_data": {"image": img}}],
+        sampling_params=sampling,
+        use_tqdm=False,
+    )
+    raw_text = outputs[0].outputs[0].text
+    n_tokens = len(outputs[0].outputs[0].token_ids)
+    boxes = _nms_and_ios(_parse_boxes(raw_text, w, h))
+    detect_ms = (time.perf_counter() - t_det) * 1000.0
+
+    result: dict[str, Any] = {
+        "image_size": [w, h],
+        "count": int(len(boxes)),
+        "boxes_xyxy": np.round(boxes, 1).tolist(),
+        "output_tokens": int(n_tokens),
+        "detect_ms": round(detect_ms, 1),
+    }
+
+    # Optional Stage-2 SKU embedding & gallery matching
+    gallery = inp.get("gallery")  # optional: {"sku_name": [float, ...], ...}
+    if return_embeddings or gallery:
+        t_emb = time.perf_counter()
+        embs = _embed_crops(img, boxes)
+        result["embed_ms"] = round((time.perf_counter() - t_emb) * 1000.0, 1)
+        if gallery and len(embs) > 0:
+            sku_names = list(gallery.keys())
+            gal_mat = np.asarray([gallery[k] for k in sku_names], dtype=np.float32)
+            gal_mat /= np.maximum(np.linalg.norm(gal_mat, axis=1, keepdims=True), 1e-8)
+            sims = embs @ gal_mat.T
+            best_idx = np.argmax(sims, axis=1)
+            best_sim = sims[np.arange(len(embs)), best_idx]
+            min_sim = float(inp.get("min_similarity", 0.55))
+            sku_counts: dict[str, int] = {}
+            labels = []
+            for idx, sc in zip(best_idx, best_sim):
+                lbl = sku_names[int(idx)] if sc >= min_sim else "unknown"
+                labels.append({"sku": lbl, "score": round(float(sc), 4)})
+                sku_counts[lbl] = sku_counts.get(lbl, 0) + 1
+            result["sku_counts"] = sku_counts
+            result["sku_labels"] = labels
+        if return_embeddings:
+            result["embeddings"] = np.round(embs, 5).tolist()
+
+    result["total_ms"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+    return result
+
+
+if __name__ == "__main__":
+    runpod.serverless.start({"handler": handler})
