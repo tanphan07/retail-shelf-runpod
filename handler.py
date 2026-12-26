@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import io
 import os
 import re
@@ -29,6 +28,16 @@ MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
 MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
 GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.72"))
 
+REF_RE = re.compile(
+    r"<ref>(.*?)</ref>\s*<box>(.*?)(?:</box>|<ref>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+PROCESSOR = None
+VLLM_ENGINE = None
+SIGLIP_PROC = None
+SIGLIP_MODEL = None
+
 
 def _ensure_model(repo_id: str, folder_name: str) -> str:
     if not VOLUME_ROOT.is_dir():
@@ -38,50 +47,68 @@ def _ensure_model(repo_id: str, folder_name: str) -> str:
     if marker.is_file():
         return str(target)
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
-    lock_path = MODEL_ROOT / f".{folder_name}.lock"
-    with open(lock_path, "w") as lock_f:
-        fcntl.flock(lock_f, fcntl.LOCK_EX)
+    lock_dir = MODEL_ROOT / f".{folder_name}.lockdir"
+    waited = 0
+    while True:
+        if marker.is_file():
+            return str(target)
+        try:
+            os.mkdir(lock_dir)
+            break
+        except FileExistsError:
+            # Break stale lock older than 10 minutes
+            try:
+                if time.time() - lock_dir.stat().st_mtime > 600:
+                    lock_dir.rmdir()
+                    continue
+            except OSError:
+                pass
+            time.sleep(2.0)
+            waited += 2
+            if waited > 600:
+                break
+    try:
         if not marker.is_file():
             print(f"[BOOT] Caching {repo_id} -> {target} ...", flush=True)
             t = time.perf_counter()
             snapshot_download(repo_id=repo_id, local_dir=str(target))
             marker.write_text("ok\n")
             print(f"[BOOT] Cached {repo_id} in {time.perf_counter() - t:.1f}s", flush=True)
+    finally:
+        try:
+            lock_dir.rmdir()
+        except OSError:
+            pass
     return str(target)
 
 
-WEVIS_PATH = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
-SIGLIP_PATH = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
+def init_models() -> None:
+    """Initialize vLLM and SigLIP2 strictly inside __main__ (safe with vLLM spawn multiprocessing)."""
+    global PROCESSOR, VLLM_ENGINE, SIGLIP_PROC, SIGLIP_MODEL
+    wevis_path = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
+    siglip_path = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
 
-REF_RE = re.compile(
-    r"<ref>(.*?)</ref>\s*<box>(.*?)(?:</box>|<ref>|$)",
-    re.DOTALL | re.IGNORECASE,
-)
+    print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path}", flush=True)
+    t0 = time.perf_counter()
+    PROCESSOR = AutoProcessor.from_pretrained(
+        wevis_path, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
+    )
+    VLLM_ENGINE = LLM(
+        model=wevis_path,
+        tokenizer=wevis_path,
+        dtype="bfloat16",
+        gpu_memory_utilization=GPU_MEM_UTIL,
+        max_model_len=8192,
+        limit_mm_per_prompt={"image": 1},
+        enable_prefix_caching=False,
+        trust_remote_code=True,
+    )
+    print(f"[BOOT] vLLM ready in {time.perf_counter() - t0:.2f}s", flush=True)
 
-# ---------------------------------------------------------------------------
-# Global warm initialization (executed once when Serverless worker boots)
-# ---------------------------------------------------------------------------
-print(f"[BOOT] Loading WeVisOne-VL vLLM from: {WEVIS_PATH}", flush=True)
-_t0 = time.perf_counter()
-PROCESSOR = AutoProcessor.from_pretrained(
-    WEVIS_PATH, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
-)
-VLLM_ENGINE = LLM(
-    model=WEVIS_PATH,
-    tokenizer=WEVIS_PATH,
-    dtype="bfloat16",
-    gpu_memory_utilization=GPU_MEM_UTIL,
-    max_model_len=8192,
-    limit_mm_per_prompt={"image": 1},
-    enable_prefix_caching=False,
-    trust_remote_code=True,
-)
-print(f"[BOOT] vLLM ready in {time.perf_counter() - _t0:.2f}s", flush=True)
-
-_t1 = time.perf_counter()
-SIGLIP_PROC = AutoImageProcessor.from_pretrained(SIGLIP_PATH)
-SIGLIP_MODEL = AutoModel.from_pretrained(SIGLIP_PATH, dtype=torch.bfloat16).to("cuda").eval()
-print(f"[BOOT] SigLIP2 ready in {time.perf_counter() - _t1:.2f}s", flush=True)
+    t1 = time.perf_counter()
+    SIGLIP_PROC = AutoImageProcessor.from_pretrained(siglip_path)
+    SIGLIP_MODEL = AutoModel.from_pretrained(siglip_path, dtype=torch.bfloat16).to("cuda").eval()
+    print(f"[BOOT] SigLIP2 ready in {time.perf_counter() - t1:.2f}s", flush=True)
 
 
 def _load_image(inp: dict[str, Any], max_side: int = 1600) -> Image.Image:
@@ -233,4 +260,5 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
+    init_models()
     runpod.serverless.start({"handler": handler})

@@ -1,0 +1,924 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShelfLens AI</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23047857'/%3E%3Cpath d='M8 13V8h5M24 13V8h-5M8 19v5h5M24 19v5h-5' stroke='white' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+<!-- Ghim phiên bản + SRI vì trang này giữ API key -->
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.11/dist/index.global.js" integrity="sha384-XXN6/S6yXj8EpXnBTw3JGR9ZM+hixGxFCLYn0FHtg9cWh0ziKmAgTPEhecbCDOmj" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/lucide@0.525.0/dist/umd/lucide.min.js" integrity="sha384-66NqpHvGmecggY2LhO9Ztqgej60hUyqKWmlIKtarVSeGDlB8gLpO7W8OvPODOql7" crossorigin="anonymous"></script>
+
+<style type="text/tailwindcss">
+  @theme { --font-sans: Inter, ui-sans-serif, system-ui, sans-serif; }
+  @layer base {
+    button, label[for], summary { @apply cursor-pointer; }
+    button:disabled { @apply cursor-not-allowed; }
+    :focus-visible { @apply outline-2 outline-offset-2 outline-emerald-600; }
+  }
+  @layer components {
+    .btn { @apply inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-md border border-slate-200 bg-white text-[13px] font-medium text-slate-700 whitespace-nowrap transition-colors hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-white; }
+    .btn-icon { @apply inline-flex items-center justify-center size-8 rounded-md text-slate-600 transition-colors hover:bg-slate-100 aria-pressed:bg-slate-100 aria-pressed:text-slate-900; }
+    .seg { @apply rounded-md text-slate-600 transition-colors hover:text-slate-900 aria-pressed:bg-white aria-pressed:text-slate-900 aria-pressed:shadow-sm; }
+    .field { @apply w-full rounded-md border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-2 focus:outline-offset-0 focus:outline-emerald-600; }
+    .label { @apply block text-[13px] font-medium text-slate-700 mb-1.5; }
+  }
+</style>
+<style>
+  svg.lucide { width: 16px; height: 16px; flex: none; stroke-width: 1.75; }
+  #viewport { background: #f8fafc radial-gradient(#dbe2ea 1px, transparent 1px) 0 0 / 20px 20px; cursor: grab; touch-action: pan-y; }
+  #viewport.panning { cursor: grabbing; }
+  #stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  #stage img { display: block; width: 100%; height: 100%; user-select: none; -webkit-user-drag: none; }
+
+  /* --k = 1 / zoom, giữ nét viền và số thứ tự cố định theo pixel màn hình */
+  .box { position: absolute; cursor: pointer; border-radius: calc(3px * var(--k)); transition: opacity .15s;
+         border: calc(2px * var(--k)) solid var(--c);
+         box-shadow: 0 0 0 calc(1px * var(--k)) rgb(255 255 255 / .85); }
+  .box::before { content: ''; position: absolute; inset: 0; background: var(--c); opacity: .06; transition: opacity .15s; }
+  .box:hover::before { opacity: .38; }
+  .box.on::before { opacity: .28; }
+  .box:hover, .box.on { border-width: calc(3px * var(--k)); z-index: 2; }
+  .box.dim { opacity: .18; }
+  .box.dim:hover { opacity: 1; }
+  .box > b { position: absolute; left: 0; top: 0; transform: scale(var(--k)); transform-origin: 0 0; padding: 0 4px;
+             font: 600 10px/15px Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums;
+             color: #0f172a; background: #fff; border-radius: 0 0 4px 0; }
+  .hide-numbers .box > b { display: none; }
+
+  #drawer { margin: 0 0 0 auto; height: 100dvh; max-height: none; width: min(420px, 100vw); max-width: none; }
+  #drawer::backdrop { background: rgb(15 23 42 / .25); }
+  #progress::after { content: ''; position: absolute; inset: 0; width: 35%; background: #047857; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%) } to { transform: translateX(300%) } }
+  .spin { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  @media (prefers-reduced-motion: reduce) { #progress::after, .spin { animation-duration: 4s } .box, .box::before { transition: none } }
+</style>
+</head>
+
+<body class="bg-slate-50 text-slate-900 font-sans antialiased lg:h-dvh lg:overflow-hidden flex flex-col">
+
+<!-- ═════════ Top bar ═════════ -->
+<header class="min-h-14 shrink-0 bg-white border-b border-slate-200 px-4 py-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+  <div class="flex items-center gap-2.5">
+    <span class="size-7 rounded-lg bg-emerald-700 text-white grid place-items-center"><i data-lucide="scan-line"></i></span>
+    <h1 class="text-[15px] font-semibold tracking-tight">ShelfLens AI</h1>
+  </div>
+  <span class="hidden md:inline-flex items-center gap-1.5 h-6 px-2 rounded-md bg-slate-100 text-xs text-slate-600">
+    <i data-lucide="cpu" class="!size-3.5"></i>WeVisOne-VL-4B (vLLM) + SigLIP 2
+  </span>
+
+  <div class="ml-auto flex flex-wrap items-center gap-2">
+    <button id="status" class="btn" title="Mở cài đặt kết nối">
+      <span id="statusDot" class="size-2 rounded-full bg-slate-400"></span><span id="statusText"></span>
+    </button>
+    <div id="sourceTabs" class="flex p-0.5 rounded-lg bg-slate-100 text-[13px] font-medium" role="group" aria-label="Nguồn dữ liệu">
+      <button class="seg h-7 px-3 whitespace-nowrap" data-source="mock">Demo Mock</button>
+      <button class="seg h-7 px-3 whitespace-nowrap" data-source="live">Live RunPod</button>
+    </div>
+    <button id="openSettings" class="btn-icon" aria-label="Cài đặt" title="Cài đặt"><i data-lucide="settings"></i></button>
+  </div>
+</header>
+
+<main class="flex-1 min-h-0 p-4 grid gap-4 lg:grid-cols-[minmax(0,7fr)_minmax(350px,3fr)]">
+
+  <!-- ═════════ Cột trái: ảnh kệ ═════════ -->
+  <section class="min-h-0 min-w-0 flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden" aria-label="Ảnh kệ hàng">
+    <div class="p-2.5 border-b border-slate-200 flex flex-wrap items-center gap-2">
+      <div id="samples" class="flex flex-wrap gap-2"></div>
+      <label for="file" class="btn ml-auto"><i data-lucide="upload"></i>Tải ảnh lên</label>
+      <input id="file" type="file" accept="image/*" class="sr-only">
+    </div>
+
+    <div id="viewport" class="relative flex-1 min-h-[60vh] lg:min-h-0 overflow-hidden">
+      <div id="stage"><img id="photo" alt="Ảnh kệ hàng đang phân tích"><div id="overlay" class="absolute inset-0"></div></div>
+      <div id="progress" class="absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-emerald-100" hidden></div>
+      <div id="dropHint" class="absolute inset-3 rounded-lg border-2 border-dashed border-emerald-600 bg-white/90 grid place-items-center text-sm font-medium text-emerald-800 pointer-events-none" hidden>Thả ảnh vào đây</div>
+    </div>
+
+    <div class="px-2.5 py-1.5 border-t border-slate-200 flex flex-wrap items-center gap-1">
+      <p id="imageInfo" class="text-xs text-slate-500 truncate min-w-0 flex-1 px-1"></p>
+      <button id="toggleBoxes" class="btn-icon" aria-pressed="true" aria-label="Hiện bounding box" title="Hiện/ẩn box (B)"><i data-lucide="square-dashed"></i></button>
+      <button id="toggleNumbers" class="btn-icon" aria-pressed="true" aria-label="Hiện số thứ tự" title="Hiện/ẩn số thứ tự (N)"><i data-lucide="hash"></i></button>
+      <span class="w-px h-5 bg-slate-200 mx-1"></span>
+      <button id="zoomOut" class="btn-icon" aria-label="Thu nhỏ" title="Thu nhỏ (-)"><i data-lucide="minus"></i></button>
+      <span id="zoomLabel" class="w-11 text-center text-xs text-slate-600 tabular-nums"></span>
+      <button id="zoomIn" class="btn-icon" aria-label="Phóng to" title="Phóng to (+)"><i data-lucide="plus"></i></button>
+      <button id="zoomFit" class="btn-icon" aria-label="Vừa khung" title="Vừa khung (0)"><i data-lucide="maximize"></i></button>
+    </div>
+  </section>
+
+  <!-- ═════════ Cột phải: điều khiển + kết quả ═════════ -->
+  <aside class="min-h-0 min-w-0 flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden" aria-label="Bảng điều khiển">
+    <div class="p-4 flex flex-col gap-3 border-b border-slate-200">
+      <div id="modeTabs" class="grid grid-cols-3 p-0.5 rounded-lg bg-slate-100" role="group" aria-label="Chế độ phân tích"></div>
+
+      <div id="queryPane">
+        <label class="label" for="query">Mô tả sản phẩm cần tìm (tiếng Anh)</label>
+        <input id="query" class="field h-9" autocomplete="off" placeholder="yellow SOLO bottle">
+        <div id="chips" class="flex flex-wrap gap-1.5 mt-2"></div>
+      </div>
+      <p id="modeHint" class="text-[13px] leading-5 text-slate-500"></p>
+
+      <div class="flex gap-2">
+        <button id="run" class="flex-1 h-10 rounded-lg bg-emerald-700 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors hover:bg-emerald-800 disabled:bg-emerald-700/70"></button>
+        <button id="cancel" class="btn !h-10 !px-3.5" hidden>Hủy</button>
+      </div>
+      <div id="error" role="alert" class="rounded-md bg-red-50 px-3 py-2 text-[13px] leading-5 text-red-800 break-words" hidden></div>
+    </div>
+
+    <div id="results" class="flex-1 min-h-0 flex flex-col"></div>
+  </aside>
+</main>
+
+<div id="tooltip" role="tooltip" class="fixed z-20 pointer-events-none max-w-72 rounded-lg bg-slate-900 px-3 py-2 text-xs leading-5 text-slate-300 shadow-lg" hidden></div>
+<div id="toast" role="status" class="fixed z-30 bottom-5 left-1/2 -translate-x-1/2 max-w-[90vw] rounded-lg bg-slate-900 px-4 py-2.5 text-[13px] text-white shadow-lg" hidden></div>
+
+<!-- ═════════ Settings drawer ═════════ -->
+<dialog id="drawer" aria-labelledby="drawerTitle" class="bg-white text-slate-900 shadow-xl">
+  <form id="settings" class="h-full flex flex-col">
+    <div class="h-14 shrink-0 px-5 border-b border-slate-200 flex items-center justify-between">
+      <h2 id="drawerTitle" class="text-[15px] font-semibold">Cài đặt</h2>
+      <button type="button" id="closeSettings" class="btn-icon" aria-label="Đóng"><i data-lucide="x"></i></button>
+    </div>
+
+    <div class="flex-1 overflow-y-auto p-5 space-y-8">
+      <section class="space-y-4">
+        <h3 class="text-sm font-semibold">Kết nối RunPod</h3>
+        <div>
+          <label class="label" for="endpointId">Endpoint ID</label>
+          <input id="endpointId" class="field h-9" autocomplete="off" spellcheck="false" placeholder="abc123xyz hoặc dán cả URL">
+        </div>
+        <div>
+          <label class="label" for="apiKey">API key</label>
+          <div class="relative">
+            <input id="apiKey" type="password" class="field h-9 !pr-10" autocomplete="off" spellcheck="false" placeholder="rpa_…">
+            <button type="button" id="toggleKey" class="btn-icon absolute right-0.5 top-0.5" aria-label="Hiện API key" aria-pressed="false"><i data-lucide="eye"></i></button>
+          </div>
+          <label for="rememberKey" class="mt-2 flex items-start gap-2 text-[13px] leading-5 text-slate-600">
+            <input id="rememberKey" type="checkbox" class="mt-0.5 size-4 accent-emerald-700">
+            Nhớ key trên máy này. Nếu tắt, key bị xóa khi đóng tab.
+          </label>
+        </div>
+        <p id="healthInfo" class="text-[13px] leading-5 text-slate-600"></p>
+      </section>
+
+      <section class="space-y-4">
+        <h3 class="text-sm font-semibold">Tham số gửi tới handler</h3>
+        <div class="grid grid-cols-2 gap-3">
+          <div><label class="label" for="maxSide">max_side (px)</label><input id="maxSide" type="number" min="320" max="4096" required class="field h-9"></div>
+          <div><label class="label" for="maxNewTokens">max_new_tokens</label><input id="maxNewTokens" type="number" min="64" max="6144" required class="field h-9"></div>
+          <div><label class="label" for="minSimilarity">min_similarity</label><input id="minSimilarity" type="number" min="0" max="1" step="0.01" required class="field h-9"></div>
+          <div><label class="label" for="clusterSim">Ngưỡng gom nhóm</label><input id="clusterSim" type="number" min="0" max="1" step="0.01" required class="field h-9"></div>
+        </div>
+        <p class="text-[13px] leading-5 text-slate-500">Ngưỡng gom nhóm chạy trên trình duyệt: các box chưa khớp gallery được gom theo độ giống nhau của embedding.</p>
+      </section>
+
+      <section class="space-y-3">
+        <h3 class="text-sm font-semibold">Gallery SKU (<span id="galleryCount"></span>)</h3>
+        <p class="text-[13px] leading-5 text-slate-500">Mỗi SKU là một vector SigLIP 2, dạng <code class="text-slate-700">{"tên SKU": [số, …]}</code>. Bạn có thể nhập file, hoặc đặt tên cho nhóm ngay trong kết quả Live.</p>
+        <ul id="galleryList" class="max-h-48 overflow-y-auto divide-y divide-slate-100"></ul>
+        <div class="flex gap-2">
+          <label for="galleryFile" class="btn"><i data-lucide="file-up"></i>Nhập JSON</label>
+          <input id="galleryFile" type="file" accept=".json,application/json" class="sr-only">
+          <button type="button" id="galleryExport" class="btn"><i data-lucide="download"></i>Xuất JSON</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="p-4 border-t border-slate-200">
+      <button class="w-full h-10 rounded-lg bg-emerald-700 text-white text-sm font-medium hover:bg-emerald-800">Lưu và kiểm tra kết nối</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+'use strict';
+
+/* ───────────────────────── Tiện ích ───────────────────────── */
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const icon = (name, cls = '') => `<i data-lucide="${name}" class="${cls}"></i>`;
+const drawIcons = () => window.lucide?.createIcons();
+const ms = v => v == null ? '–' : `${Math.round(v).toLocaleString('vi-VN')} ms`;
+const sleep = (t, signal) => new Promise((ok, fail) => {
+  const id = setTimeout(ok, t);
+  signal?.addEventListener('abort', () => { clearTimeout(id); fail(new DOMException('Aborted', 'AbortError')); }, { once: true });
+});
+const rng = seed => () => {                       // mulberry32: ảnh mẫu giống nhau ở mọi lần mở
+  let t = seed += 0x6D2B79F5;
+  t = Math.imul(t ^ t >>> 15, t | 1);
+  t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const store = {                                   // storage có thể bị chặn khi mở bằng file://
+  get(k, area = 'localStorage') { try { return JSON.parse(window[area].getItem(`shelflens.${k}`)); } catch { return null; } },
+  set(k, v, area = 'localStorage') {
+    try { v == null ? window[area].removeItem(`shelflens.${k}`) : window[area].setItem(`shelflens.${k}`, JSON.stringify(v)); return true; }
+    catch { return false; }
+  },
+};
+function toast(msg) {
+  ($('drawer').open ? $('drawer') : document.body).append($('toast'));   // dialog nằm ở top layer, che mọi thứ bên ngoài
+  $('toast').textContent = msg;
+  $('toast').hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => $('toast').hidden = true, 3500);
+}
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ───────────────────────── Cấu hình & trạng thái ───────────────────────── */
+const MODES = {
+  detect_all:       { label: 'Đếm tất cả',      sub: 'Product',           hint: 'Đếm mọi sản phẩm nhìn thấy trên kệ, không phân loại.' },
+  referring:        { label: 'Tìm theo mô tả',  sub: 'Referring',         hint: '' },
+  detect_and_embed: { label: 'Kiểm kê SKU',     sub: 'Detect + SigLIP 2', hint: 'Phát hiện sản phẩm rồi so khớp từng box với gallery SKU.' },
+};
+const ACCENT = '#059669', NEUTRAL = '#64748b';
+// Thứ tự màu đã kiểm định cho người mù màu; SKU thứ 9 trở đi dùng màu trung tính.
+const PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
+
+const cfg = { endpointId: '', maxSide: 1600, maxNewTokens: 3072, minSimilarity: 0.55, clusterSim: 0.85, ...store.get('cfg') };
+let apiKey = store.get('key') ?? store.get('key', 'sessionStorage') ?? '';
+let gallery = store.get('gallery') ?? {};
+
+const state = {
+  source: store.get('source') === 'live' ? 'live' : 'mock',
+  mode: 'detect_and_embed',
+  image: null,            // { name, el, scene? }
+  results: {},            // kết quả theo từng chế độ của ảnh hiện tại
+  selected: null,         // key nhóm SKU đang lọc
+  editing: null,          // key nhóm đang đặt tên
+  job: null,              // { controller, startedAt, phase, id }
+  health: null,           // { ok, text }
+  colors: new Map(),
+  view: { s: 1, x: 0, y: 0, fitted: true },
+};
+const current = () => state.results[state.mode];
+
+/* ───────────────────────── Ảnh kệ mẫu (SVG) + ground truth ───────────────────────── */
+const SHAPES = {
+  can: (w, h, p) => `<rect y="4" width="${w}" height="${h - 4}" rx="9" fill="${p.c}"/><path d="M0 ${h * .68}Q${w / 2} ${h * .5} ${w} ${h * .74}V${h * .84}Q${w / 2} ${h * .6} 0 ${h * .78}Z" fill="#fff" opacity=".85"/>
+    <rect y="4" width="${w}" height="${h - 4}" rx="9" fill="url(#cyl)"/><ellipse cx="${w / 2}" cy="7" rx="${w / 2 - 4}" ry="5" fill="#d5dbe3" stroke="#94a3b8"/>${text(w, h * .42, p.label, p.ink)}`,
+  bottle: (w, h, p) => {
+    const d = `M${w * .35} 14V${h * .18}Q${w * .35} ${h * .27} 2 ${h * .36}V${h - 9}Q2 ${h} 11 ${h}H${w - 11}Q${w - 2} ${h} ${w - 2} ${h - 9}V${h * .36}Q${w * .65} ${h * .27} ${w * .65} ${h * .18}V14Z`;
+    return `<path d="${d}" fill="${p.c}"/><rect x="2" y="${h * .46}" width="${w - 4}" height="${h * .27}" fill="${p.c2}"/><path d="${d}" fill="url(#cyl)"/>
+      <rect x="${w * .31}" width="${w * .38}" height="19" rx="3" fill="${p.cap}"/>${text(w, h * .615, p.label, p.ink)}`;
+  },
+  pump: (w, h, p) => `<rect x="${w * .45}" y="8" width="${w * .1}" height="${h * .12}" fill="${p.cap}"/><path d="M${w * .12} 6Q${w * .12} 0 ${w * .2} 0H${w * .68}V13H${w * .24}V19H${w * .12}Z" fill="${p.cap}"/>
+    <rect x="${w * .32}" y="${h * .11}" width="${w * .36}" height="${h * .1}" rx="3" fill="${p.cap}"/><rect y="${h * .19}" width="${w}" height="${h * .81}" rx="13" fill="${p.c}"/>
+    <rect x="${w * .1}" y="${h * .38}" width="${w * .8}" height="${h * .42}" rx="5" fill="${p.c2}"/><rect y="${h * .19}" width="${w}" height="${h * .81}" rx="13" fill="url(#cyl)"/>${text(w, h * .55, p.label, p.ink)}`,
+  flip: (w, h, p) => `<rect x="${w * .2}" width="${w * .6}" height="${h * .16}" rx="5" fill="${p.cap}"/><rect y="${h * .13}" width="${w}" height="${h * .87}" rx="20" fill="${p.c}"/>
+    <ellipse cx="${w / 2}" cy="${h * .55}" rx="${w * .41}" ry="${h * .2}" fill="${p.c2}"/><rect y="${h * .13}" width="${w}" height="${h * .87}" rx="20" fill="url(#cyl)"/>${text(w, h * .55, p.label, p.ink)}`,
+  jar: (w, h, p, r) => {
+    const candy = Array.from({ length: 46 }, () => `<circle cx="${9 + r() * (w - 18)}" cy="${h * .27 + r() * (h * .67)}" r="7.5" fill="${p.c.split(',')[Math.floor(r() * p.c.split(',').length)]}"/>`).join('');
+    return `<rect y="${h * .13}" width="${w}" height="${h * .87}" rx="15" fill="#eaf1f6"/>${candy}<rect y="${h * .13}" width="${w}" height="${h * .87}" rx="15" fill="url(#cyl)" stroke="#a9bac8" stroke-width="1.5"/>
+      <rect x="${w * .08}" y="${h * .45}" width="${w * .84}" height="${h * .28}" rx="4" fill="${p.c2}"/><rect x="4" width="${w - 8}" height="${h * .17}" rx="5" fill="${p.cap}"/>${text(w * .8, h * .59, p.label, p.ink, w * .1)}`;
+  },
+  bag: (w, h, p) => {
+    const zig = Array.from({ length: 11 }, (_, i) => `L${w * (i + 1) / 11} ${i % 2 ? 0 : 5}`).join('');
+    const d = `M0 0${zig}L${w - 4} ${h / 2}L${w} ${h}H0L4 ${h / 2}Z`;
+    return `<path d="${d}" fill="${p.c}"/><ellipse cx="${w / 2}" cy="${h * .47}" rx="${w * .4}" ry="${h * .2}" fill="${p.c2}"/><path d="${d}" fill="url(#cyl)"/>
+      <path d="M0 14H${w}M0 ${h - 10}H${w}" stroke="#fff" opacity=".35"/>${text(w * .84, h * .47, p.label, p.ink, w * .08)}`;
+  },
+};
+function text(w, y, s, fill, dx = 0) {
+  const size = Math.min(w * .3, w * .86 / (s.length * .66));
+  return `<text x="${dx + w / 2}" y="${y}" font-size="${size.toFixed(1)}" fill="${fill}" text-anchor="middle" dominant-baseline="central" font-family="Arial, sans-serif" font-weight="700">${s}</text>`;
+}
+const product = (name, shape, w, h, c, c2, cap, ink, label, tags) => ({ name, shape, w, h, c, c2, cap, ink, label, tags: new Set(tags.split(' ')) });
+
+const SCENES = [
+  { id: 'soda', title: 'Kệ nước ngọt', seed: 11, chips: ['yellow SOLO bottle', 'red cola can', 'water bottle'],
+    skus: {
+      solo:   product('SOLO Chanh Vàng 390ml', 'bottle', 74, 230, '#f7c600', '#fff6c9', '#1c8a3b', '#a15c00', 'SOLO', 'yellow solo lemon bottle drink green cap'),
+      orange: product('Fresca Cam 390ml', 'bottle', 74, 222, '#f07a13', '#1d4f9c', '#1d4f9c', '#fff', 'FRESCA', 'orange fresca bottle drink blue cap label'),
+      colaB:  product('Kola Classic 390ml', 'bottle', 72, 230, '#3c1a12', '#c8161d', '#c8161d', '#fff', 'KOLA', 'dark brown cola kola bottle drink red cap label'),
+      water:  product('Aqua Spring 500ml', 'bottle', 72, 224, '#a9d8f2', '#1769b5', '#1769b5', '#fff', 'AQUA', 'blue clear water aqua bottle drink cap'),
+      tea:    product('Trà Xanh Zen 455ml', 'bottle', 74, 218, '#8fae3c', '#f4f7e4', '#e8e8e0', '#3d6b1c', 'ZEN', 'green tea zen bottle drink white cap'),
+      colaC:  product('Kola Classic lon 330ml', 'can', 70, 128, '#d11a22', '', '', '#fff', 'KOLA', 'red cola kola can drink'),
+      zero:   product('Kola Zero lon 330ml', 'can', 70, 128, '#1f2226', '', '', '#fff', 'ZERO', 'black dark cola kola zero can drink'),
+      lemon:  product('Lime Up lon 330ml', 'can', 70, 128, '#1b9a4b', '', '', '#fff', 'LIME', 'green lime lemon can drink'),
+    },
+    rows: [[['solo', 6], ['orange', 5], ['colaB', 6]], [['colaC', 7], ['zero', 5], ['lemon', 6]], [['water', 6], [null, 1], ['tea', 5], ['solo', 5]], [['lemon', 5], ['colaC', 6], [null, 2], ['zero', 5]]] },
+  { id: 'shower', title: 'Kệ sữa tắm', seed: 23, chips: ['white pump bottle', 'pink shower gel', 'black shampoo bottle'],
+    skus: {
+      milk:   product('Milky Care 850g', 'pump', 92, 250, '#f7f5ef', '#d9e8f5', '#9fb4c6', '#2b5f8c', 'MILKY', 'white milky pump bottle shower gel'),
+      rose:   product('Rosé Bloom 850g', 'pump', 92, 250, '#ec9db3', '#fff0f4', '#fff', '#b03a5e', 'ROSÉ', 'pink rose bloom pump bottle shower gel'),
+      mint:   product('Fresh Mint 850g', 'pump', 92, 244, '#4fb9a5', '#e9f8f5', '#24786a', '#1d6b5d', 'MINT', 'green teal mint pump bottle shower gel'),
+      men:    product('Nordic Men 650g', 'flip', 86, 220, '#23282f', '#3d4752', '#8d98a5', '#fff', 'NORDIC', 'black dark nordic men shampoo bottle'),
+      honey:  product('Honey Silk 650g', 'flip', 86, 214, '#e9a93a', '#fff5de', '#fff', '#8a5a08', 'HONEY', 'yellow honey silk shampoo bottle white cap'),
+      lav:    product('Lavender Calm 650g', 'flip', 86, 218, '#8f7cc0', '#f1edfa', '#5c4a90', '#5c4a90', 'CALM', 'purple lavender calm shampoo bottle'),
+    },
+    rows: [[['milk', 6], ['rose', 4], ['mint', 4]], [['men', 5], [null, 1], ['honey', 5], ['lav', 4]], [['rose', 5], ['mint', 4], ['milk', 5]]] },
+  { id: 'candy', title: 'Kệ kẹo', seed: 37, chips: ['glass jar with red lid', 'glass jar with blue lid', 'green candy bag'],
+    skus: {
+      jarRed: product('Fruit Drops hũ 400g', 'jar', 112, 168, '#e4433f,#f3b229,#58b05c,#f08a2c', '#fff', '#c9252d', '#c9252d', 'FRUIT', 'glass jar red lid fruit candy drop'),
+      jarBlu: product('Ocean Mints hũ 400g', 'jar', 112, 168, '#77c3e8,#f4fafd,#3c8fcf', '#fff', '#1f5fa8', '#1f5fa8', 'OCEAN', 'glass jar blue lid ocean mint candy'),
+      bagGrn: product('Sour Apple gói 120g', 'bag', 106, 156, '#6cb33f', '#fff', '', '#3f7a1d', 'APPLE', 'green sour apple candy bag'),
+      bagRed: product('Berry Chews gói 120g', 'bag', 106, 156, '#d6336c', '#fff', '', '#a81e4f', 'BERRY', 'red pink berry chew candy bag'),
+      bagYel: product('Butter Toffee gói 120g', 'bag', 106, 156, '#eeb422', '#7a4313', '', '#fff', 'TOFFEE', 'yellow butter toffee candy bag'),
+      bagBlu: product('Milk Cream gói 120g', 'bag', 106, 156, '#4a86d0', '#fff', '', '#28599a', 'MILK', 'blue milk cream candy bag'),
+    },
+    rows: [[['jarRed', 6], ['jarBlu', 6]], [['bagGrn', 4], ['bagRed', 5], [null, 1], ['bagYel', 3]], [['jarBlu', 4], ['jarRed', 7]], [['bagBlu', 6], ['bagYel', 3], ['bagGrn', 3]]] },
+];
+
+function buildScene(scene) {
+  const W = 1500, PAD = 50, GAP = 5, r = rng(scene.seed);
+  scene.products = [];
+  let y = 40, svg = '';
+  for (const row of scene.rows) {
+    const rowH = Math.max(...row.map(([k]) => scene.skus[k]?.h ?? 0));
+    const widths = row.map(([k, n]) => n * ((scene.skus[k]?.w ?? 80) + GAP));
+    const space = (W - 2 * PAD - widths.reduce((a, b) => a + b)) / Math.max(1, row.length - 1);
+    const base = y + 26 + rowH;
+    svg += `<rect x="30" y="${y}" width="${W - 60}" height="${rowH + 26}" fill="url(#back)"/>
+      <rect x="20" y="${base}" width="${W - 40}" height="26" fill="#b9c3cf"/><rect x="20" y="${base}" width="${W - 40}" height="4" fill="#f8fafc"/>`;
+    let x = PAD;
+    row.forEach(([k, n], g) => {
+      const p = scene.skus[k];
+      for (let i = 0; p && i < n; i++) {
+        const px = x + i * (p.w + GAP) + r() * 2;
+        svg += `<ellipse cx="${px + p.w / 2}" cy="${base}" rx="${p.w / 2}" ry="5" opacity=".25"/><g transform="translate(${px} ${base - p.h})">${SHAPES[p.shape](p.w, p.h, p, r)}</g>`;
+        scene.products.push({ sku: p, box: [px, base - p.h, px + p.w, base] });
+      }
+      if (p) svg += `<rect x="${x + 4}" y="${base + 5}" width="66" height="19" rx="2" fill="#fff"/><text x="${x + 37}" y="${base + 15}" font-size="12" font-weight="700" font-family="Arial, sans-serif" text-anchor="middle" dominant-baseline="central" fill="#334155">${9 + Math.floor(r() * 80)}.${r() > .5 ? 9 : 5}00đ</text>`;
+      x += widths[g] + space;
+    });
+    y = base + 26;
+  }
+  const H = Math.round(y + 24);
+  scene.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+    <defs><linearGradient id="cyl"><stop offset="0" stop-opacity=".28"/><stop offset=".22" stop-color="#fff" stop-opacity=".3"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-opacity=".3"/></linearGradient>
+    <linearGradient id="back" x2="0" y2="1"><stop offset="0" stop-color="#8f9baa"/><stop offset="1" stop-color="#c9d1da"/></linearGradient></defs>
+    <rect width="${W}" height="${H}" fill="#e2e7ed"/><rect x="20" y="28" width="${W - 40}" height="${H - 40}" rx="4" fill="#d3dae2"/>${svg}</svg>`);
+}
+
+/* Mock trả về đúng cấu trúc output của handler.py */
+function mockInfer(scene, mode, query) {
+  const r = rng(scene.seed * 7 + mode.length);
+  const words = query.toLowerCase().match(/[\p{L}\d]+/gu)?.filter(t => !['a', 'an', 'the', 'with', 'of', 'and', 'in'].includes(t)) ?? [];
+  const hit = tags => words.length > 0 && words.every(t => tags.has(t) || tags.has(t.replace(/s$/, '')));
+  const found = scene.products
+    .filter(p => mode !== 'referring' || hit(p.sku.tags))
+    .map(p => ({ sku: p.sku.name, box: p.box.map(v => +(v + (r() - .5) * 5).toFixed(1)) }))
+    .sort((a, b) => area(b.box) - area(a.box));
+  const tokens = 14 + found.length * 13;
+  const out = { image_size: [state.image.el.naturalWidth, state.image.el.naturalHeight], count: found.length, boxes_xyxy: found.map(f => f.box), output_tokens: tokens, detect_ms: +(210 + tokens * 1.9 + r() * 40).toFixed(1) };
+  if (mode === 'detect_and_embed') {
+    out.embed_ms = +(24 + found.length * 1.3 + r() * 10).toFixed(1);
+    out.sku_labels = found.map(f => {
+      const score = +(r() < .05 ? .42 + r() * .12 : .78 + r() * .18).toFixed(4);
+      return { sku: score >= cfg.minSimilarity ? f.sku : 'unknown', score };
+    });
+    out.sku_counts = {};
+    for (const { sku } of out.sku_labels) out.sku_counts[sku] = (out.sku_counts[sku] ?? 0) + 1;
+  }
+  out.total_ms = +(out.detect_ms + (out.embed_ms ?? 0) + 38 + r() * 20).toFixed(1);
+  return out;
+}
+
+/* ───────────────────────── RunPod API ───────────────────────── */
+const HTTP_ERRORS = { 401: 'API key không hợp lệ hoặc không có quyền với endpoint này.', 403: 'API key không có quyền với endpoint này.', 404: 'Không tìm thấy endpoint. Kiểm tra lại Endpoint ID.', 413: 'Ảnh quá lớn. Giảm max_side trong Cài đặt.', 429: 'RunPod đang giới hạn tần suất gọi. Thử lại sau ít giây.' };
+
+async function runpod(path, { signal, body } = {}) {
+  let res;
+  try {
+    res = await fetch(`https://api.runpod.ai/v2/${cfg.endpointId}${path}`, {
+      method: body !== undefined ? 'POST' : 'GET', signal,
+      headers: { Authorization: `Bearer ${apiKey}`, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    throw new Error('Không kết nối được tới api.runpod.ai. Kiểm tra mạng rồi thử lại.');
+  }
+  if (!res.ok) throw new Error(HTTP_ERRORS[res.status] ?? `RunPod trả về lỗi HTTP ${res.status}.`);
+  return res.json();
+}
+
+function encodeImage(img, maxSide) {               // vẽ lại qua canvas: thu nhỏ + bỏ xoay EXIF
+  const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.naturalWidth * k), height: Math.round(img.naturalHeight * k) });
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.92).split(',')[1];   // handler cần base64 thuần, không có tiền tố data:
+}
+
+async function liveInfer(job, mode, query) {
+  const { signal } = job.controller;
+  const embed = mode === 'detect_and_embed';
+  const input = {
+    image_base64: encodeImage(state.image.el, cfg.maxSide), mode, query,
+    max_side: cfg.maxSide, max_new_tokens: cfg.maxNewTokens, return_embeddings: embed,
+    ...(embed && Object.keys(gallery).length && { gallery, min_similarity: cfg.minSimilarity }),
+  };
+  let data = await runpod('/runsync', { signal, body: { input } });
+  while (data.status === 'IN_QUEUE' || data.status === 'IN_PROGRESS') {   // runsync hết giờ chờ khi cold start
+    job.id = data.id;
+    job.phase = data.status === 'IN_QUEUE' ? 'Đang chờ worker khởi động' : 'Worker đang xử lý';
+    await sleep(2000, signal);
+    data = await runpod(`/status/${job.id}`, { signal });
+  }
+  if (data.status !== 'COMPLETED' || !Array.isArray(data.output?.boxes_xyxy)) {
+    let detail = data.error ?? data.output?.error ?? 'không có output hợp lệ';
+    try { detail = JSON.parse(detail).error_message ?? detail; } catch {}
+    throw new Error(`Job ${data.status ?? 'lỗi'}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
+  }
+  return { out: data.output, delayMs: data.delayTime };
+}
+
+async function checkHealth() {
+  if (!cfg.endpointId || !apiKey) { state.health = null; return renderStatus(); }
+  state.health = { text: 'Đang kiểm tra…' };
+  renderStatus();
+  try {
+    const { workers = {}, jobs = {} } = await runpod('/health');
+    const ready = Math.max(workers.ready ?? 0, (workers.idle ?? 0) + (workers.running ?? 0));
+    state.health = { ok: true, text: ready ? `Sẵn sàng, ${ready} worker` : 'Đã kết nối, worker đang ngủ',
+      detail: `${ready ? `${ready} worker sẵn sàng` : 'Chưa có worker nào chạy, lần gọi đầu sẽ mất thêm thời gian khởi động'}. Hàng đợi: ${jobs.inQueue ?? 0} job.` };
+  } catch (e) { state.health = { ok: false, text: 'Lỗi kết nối', detail: e.message }; }
+  renderStatus();
+}
+
+/* ───────────────────────── Chuẩn hóa kết quả ───────────────────────── */
+const area = ([x1, y1, x2, y2]) => (x2 - x1) * (y2 - y1);
+const unit = v => { const n = Math.hypot(...v) || 1; return v.map(x => x / n); };
+const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+
+function toResult(out, meta) {
+  const { embeddings, ...output } = out;
+  const items = out.boxes_xyxy.map((box, i) => {
+    const label = out.sku_labels?.[i];
+    if (label) return { i, box, score: label.score, name: label.sku, kind: label.sku === 'unknown' ? 'unknown' : 'sku' };
+    return { i, box, score: null, name: meta.mode === 'referring' ? meta.query : 'Sản phẩm', kind: 'plain' };
+  });
+  // Box chưa có SKU nhưng có embedding: gom theo cosine để đếm và đặt tên được
+  if (embeddings?.length === items.length) {
+    const clusters = [];
+    for (const it of items.filter(t => t.kind !== 'sku')) {
+      const e = embeddings[it.i];
+      let best = null, sim = cfg.clusterSim;
+      for (const c of clusters) { const s = dot(e, c.center); if (s >= sim) { best = c; sim = s; } }
+      if (!best) clusters.push(best = { sum: e.map(() => 0), items: [] });
+      best.items.push(it);
+      best.sum = best.sum.map((v, k) => v + e[k]);
+      best.center = unit(best.sum);
+    }
+    clusters.sort((a, b) => b.items.length - a.items.length).forEach((c, n) => c.items.forEach(it =>
+      Object.assign(it, { name: `Nhóm ${n + 1}`, kind: 'cluster', score: dot(embeddings[it.i], c.center), center: c.center })));
+  }
+  // Đánh số theo thứ tự đọc: từng tầng kệ, trái sang phải (handler sắp theo diện tích)
+  const heights = items.map(t => t.box[3] - t.box[1]).sort((a, b) => a - b);
+  const tol = (heights[heights.length >> 1] ?? 0) / 2;
+  const byRow = [...items].sort((a, b) => a.box[3] - b.box[3]);
+  let row = 0;
+  byRow.forEach((t, k) => { if (k && t.box[3] - byRow[k - 1].box[3] > tol) row++; t.row = row; });
+  byRow.sort((a, b) => a.row - b.row || a.box[0] - b.box[0]).forEach((t, k) => t.no = k + 1);
+  return regroup({ ...meta, output, items });
+}
+
+function regroup(res) {
+  const groups = new Map();
+  for (const it of res.items) {
+    it.key = `${it.kind}:${it.name}`;
+    if (!groups.has(it.key)) groups.set(it.key, { key: it.key, name: it.name, kind: it.kind, count: 0, scoreSum: 0, center: it.center });
+    const g = groups.get(it.key);
+    g.count++;
+    g.scoreSum += it.score ?? 0;
+  }
+  const rank = { sku: 0, plain: 0, cluster: 1, unknown: 2 };
+  res.groups = [...groups.values()].sort((a, b) => rank[a.kind] - rank[b.kind] || b.count - a.count);
+  for (const g of res.groups) if (!state.colors.has(g.key)) {
+    const used = new Set(state.colors.values());
+    state.colors.set(g.key, g.kind === 'plain' ? ACCENT : g.kind === 'unknown' ? NEUTRAL : PALETTE.find(c => !used.has(c)) ?? NEUTRAL);
+  }
+  return res;
+}
+
+/* ───────────────────────── Hành động ───────────────────────── */
+async function run() {
+  if (state.job) return;
+  const { mode, source, image } = state;
+  const query = mode === 'referring' ? $('query').value.trim() : 'product';
+  if (!image) return;
+  if (!query) { $('query').focus(); return showError('Nhập mô tả sản phẩm cần tìm trước khi chạy.'); }
+  if (source === 'mock' && !image.scene) return showError('Demo Mock chỉ có dữ liệu cho 3 ảnh mẫu. Chuyển sang Live RunPod để phân tích ảnh của bạn.');
+  if (source === 'live' && (!cfg.endpointId || !apiKey)) { openDrawer(); return showError('Nhập Endpoint ID và API key để chạy Live RunPod.'); }
+
+  const job = state.job = { controller: new AbortController(), startedAt: performance.now(), phase: 'Đang phân tích' };
+  showError('');
+  renderRun();
+  job.timer = setInterval(renderRun, 100);
+  try {
+    let out, delayMs;
+    if (source === 'mock') { await sleep(900, job.controller.signal); out = mockInfer(image.scene, mode, query); }
+    else ({ out, delayMs } = await liveInfer(job, mode, query));
+    state.results[mode] = toResult(out, { mode, query, source, image: image.name, delayMs, wallMs: performance.now() - job.startedAt, tokenLimit: cfg.maxNewTokens });
+    state.selected = state.editing = null;
+    if (source === 'live') state.health = { ok: true, text: 'Đã kết nối' };
+  } catch (e) {
+    if (e.name !== 'AbortError') showError(e.message);
+  } finally {
+    clearInterval(job.timer);
+    if (state.job === job) state.job = null;
+    renderRun(); renderResults(); renderStatus();
+  }
+}
+
+function cancelRun() {
+  const job = state.job;
+  if (!job) return;
+  state.job = null;
+  job.controller.abort();
+  if (job.id) runpod(`/cancel/${job.id}`, { body: {} }).catch(() => {});
+  else if (state.source === 'live') toast('Đã ngừng chờ. Job đã gửi có thể vẫn chạy trên RunPod.');
+}
+
+async function loadImage(src, name, scene) {
+  const el = new Image();
+  el.src = src;
+  const ticket = loadImage.ticket = {};
+  try { await el.decode(); } catch { return toast('Không đọc được ảnh này. Hãy dùng JPG, PNG hoặc WebP.'); }
+  if (ticket !== loadImage.ticket) return;         // người dùng đã chọn ảnh khác trong lúc giải mã
+  cancelRun();
+  if (state.image?.el.src.startsWith('blob:')) URL.revokeObjectURL(state.image.el.src);
+  Object.assign(state, { image: { name, el, scene }, results: {}, selected: null, editing: null });
+  state.colors.clear();
+  $('photo').src = src;
+  $('stage').style.width = `${el.naturalWidth}px`;
+  $('stage').style.height = `${el.naturalHeight}px`;
+  $('imageInfo').textContent = `${name}, ${el.naturalWidth} × ${el.naturalHeight} px. Kéo-thả hoặc Ctrl+V để đổi ảnh.`;
+  showError('');
+  fit(); renderControls(); renderResults();
+}
+const loadFile = file => file?.type.startsWith('image/') ? loadImage(URL.createObjectURL(file), file.name || 'Ảnh dán') : file && toast('File này không phải ảnh.');
+
+function select(key) {
+  state.selected = state.selected === key ? null : key;
+  renderSelection();
+  document.querySelector('[data-group][aria-pressed="true"]')?.scrollIntoView({ block: 'nearest' });
+}
+
+function saveGallery(next) {
+  if (!store.set('gallery', next)) toast('Bộ nhớ trình duyệt đã đầy, gallery chỉ giữ tới khi đóng tab.');
+  gallery = next;
+  renderGallery();
+}
+function nameCluster(key, raw) {
+  const name = raw.trim(), res = current(), g = res.groups.find(t => t.key === key);
+  state.editing = null;
+  if (name && name.toLowerCase() !== 'unknown' && g) {
+    const old = gallery[name];
+    const vec = old?.length === g.center.length ? unit(unit(old).map((v, i) => v + g.center[i])) : g.center;
+    saveGallery({ ...gallery, [name]: vec.map(v => +v.toFixed(5)) });
+    res.items.filter(t => t.key === key).forEach(t => Object.assign(t, { name, kind: 'sku' }));
+    if (!state.colors.has(`sku:${name}`)) state.colors.set(`sku:${name}`, state.colors.get(key));
+    state.colors.delete(key);
+    regroup(res);
+    state.selected = null;
+    toast(`Đã lưu "${name}" vào gallery.`);
+  }
+  renderResults();
+}
+
+function exportResult(type) {
+  const res = current();
+  if (!res) return;
+  const rows = [...res.items].sort((a, b) => a.no - b.no);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const file = `shelflens-${res.source}-${res.mode}-${stamp}`;
+  if (type === 'json') {
+    const items = rows.map(t => ({ no: t.no, box_index: t.i, sku: t.name, kind: t.kind, score: t.score, box_xyxy: t.box }));
+    return download(`${file}.json`, JSON.stringify({ source: res.source, image: res.image, mode: res.mode, query: res.query, exported_at: new Date().toISOString(), output: res.output, items }, null, 2), 'application/json');
+  }
+  const cell = v => { const s = String(v ?? ''); return `"${(typeof v === 'string' && /^[=+\-@]/.test(s) ? `'${s}` : s).replace(/"/g, '""')}"`; };
+  const csv = [['no', 'sku', 'score', 'x1', 'y1', 'x2', 'y2'], ...rows.map(t => [t.no, t.name, t.score, ...t.box])].map(r => r.map(cell).join(',')).join('\r\n');
+  download(`${file}.csv`, '\ufeff' + csv, 'text/csv;charset=utf-8');    // BOM để Excel đọc đúng tiếng Việt
+}
+
+/* ───────────────────────── Render ───────────────────────── */
+function showError(msg) { $('error').textContent = msg; $('error').hidden = !msg; }
+
+function renderStatus() {
+  const configured = cfg.endpointId && apiKey, h = state.health;
+  const [text, dot] = state.source === 'mock' ? ['Không gọi mạng', 'bg-slate-400']
+    : !configured ? ['Chưa cấu hình RunPod', 'bg-amber-500']
+    : h?.ok ? [h.text, 'bg-emerald-600'] : h?.ok === false ? [h.text, 'bg-red-600'] : [h?.text ?? 'Chưa kiểm tra', 'bg-slate-400'];
+  $('statusText').textContent = text;
+  $('statusDot').className = `size-2 rounded-full ${dot}`;
+  $('healthInfo').textContent = !configured ? 'Nhập đủ hai ô trên để dùng chế độ Live.' : h?.detail ?? h?.text ?? '';
+  document.querySelectorAll('[data-source]').forEach(b => b.setAttribute('aria-pressed', b.dataset.source === state.source));
+}
+
+function renderControls() {
+  document.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === state.mode));
+  document.querySelectorAll('[data-sample]').forEach(b => b.setAttribute('aria-pressed', b.dataset.sample === state.image?.scene?.id));
+  $('queryPane').hidden = state.mode !== 'referring';
+  const n = Object.keys(gallery).length;
+  const hint = state.mode === 'detect_and_embed' && state.source === 'live'
+    ? n ? `So khớp với ${n} SKU trong gallery. Box không khớp được gom thành nhóm.` : 'Gallery đang trống: box giống nhau được gom thành nhóm, bạn đặt tên nhóm để tạo SKU.'
+    : MODES[state.mode].hint;
+  $('modeHint').textContent = hint;
+  $('modeHint').hidden = !hint;
+  $('chips').innerHTML = (state.image?.scene?.chips ?? ['yellow SOLO bottle', 'glass jar with red lid'])
+    .map(c => `<button data-chip="${esc(c)}" class="h-7 px-2.5 rounded-full border border-slate-200 text-xs text-slate-600 hover:border-slate-300 hover:bg-slate-50">${esc(c)}</button>`).join('');
+}
+
+function renderRun() {
+  const job = state.job, busy = !!job;
+  if ($('run').dataset.busy !== String(busy)) {    // chỉ dựng lại nút khi đổi trạng thái để icon quay mượt
+    $('run').dataset.busy = busy;
+    $('run').disabled = busy;
+    $('run').innerHTML = busy ? `${icon('loader-circle', 'spin')}<span id="runText" class="tabular-nums"></span>` : `${icon('scan-search')}Phân tích kệ hàng`;
+    $('cancel').hidden = $('progress').hidden = !busy;
+    drawIcons();
+  }
+  if (busy) $('runText').textContent = `${job.phase}… ${((performance.now() - job.startedAt) / 1000).toFixed(1)}s`;
+}
+
+function renderResults() {
+  const res = current();
+  if (!res) {
+    $('overlay').replaceChildren();
+    $('results').innerHTML = `<div class="flex-1 grid place-items-center p-8 text-center text-[13px] leading-5 text-slate-500"><p class="max-w-60">Chưa có kết quả cho chế độ này. Bấm <span class="font-medium text-slate-700">Phân tích kệ hàng</span> để bắt đầu.</p></div>`;
+    return hideTooltip();
+  }
+  const { output: o, groups } = res;
+  const [W, H] = o.image_size;
+  const pct = (v, t) => `${(v / t * 100).toFixed(3)}%`;
+  $('overlay').innerHTML = res.items.map(({ i, no, key, box: [x1, y1, x2, y2] }) =>
+    `<div class="box" data-i="${i}" style="--c:${state.colors.get(key)};left:${pct(x1, W)};top:${pct(y1, H)};width:${pct(x2 - x1, W)};height:${pct(y2 - y1, H)}"><b>${no}</b></div>`).join('');
+
+  const skus = groups.filter(g => g.kind === 'sku').length, clusters = groups.filter(g => g.kind === 'cluster').length;
+  const unknown = groups.find(g => g.kind === 'unknown')?.count ?? 0;
+  const skuNote = clusters ? `${clusters} nhóm chưa đặt tên` : unknown ? `${unknown} box chưa nhận ra` : res.mode === 'detect_and_embed' ? 'Đã khớp gallery' : 'Chỉ có ở Kiểm kê SKU';
+  const other = Math.max(0, o.total_ms - o.detect_ms - (o.embed_ms ?? 0));
+  const parts = [['detect_ms', o.detect_ms, 'bg-emerald-700'], ['embed_ms', o.embed_ms, 'bg-emerald-400'], ['Khác', other, 'bg-slate-300']];
+  const truncated = o.output_tokens >= res.tokenLimit;
+
+  $('results').innerHTML = `
+    <div class="p-4 border-b border-slate-200 space-y-4">
+      <dl class="grid grid-cols-2 gap-4">
+        <div><dt class="text-[13px] text-slate-500">Tổng sản phẩm</dt><dd class="mt-0.5 text-3xl font-semibold tracking-tight">${o.count}</dd>
+          <dd class="text-xs text-slate-500">${res.source === 'mock' ? 'Dữ liệu mock' : `${o.output_tokens} token đầu ra`}</dd></div>
+        <div><dt class="text-[13px] text-slate-500">SKU nhận diện</dt><dd class="mt-0.5 text-3xl font-semibold tracking-tight">${res.mode === 'detect_and_embed' ? skus : '–'}</dd>
+          <dd class="text-xs text-slate-500">${skuNote}</dd></div>
+      </dl>
+      <div>
+        <div class="flex items-baseline justify-between text-[13px]"><span class="text-slate-500">Độ trễ GPU (total_ms)</span><span class="font-semibold tabular-nums">${ms(o.total_ms)}</span></div>
+        <div class="mt-2 flex gap-0.5 h-1.5 rounded-full overflow-hidden">${parts.map(([, v, c]) => v ? `<span class="${c}" style="flex:${v} 0 0"></span>` : '').join('')}</div>
+        <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">${parts.map(([n, v, c]) => `<span class="inline-flex items-center gap-1.5"><span class="size-2 rounded-xs ${c}"></span>${n} <span class="tabular-nums text-slate-900">${ms(v)}</span></span>`).join('')}</div>
+        ${res.source === 'live' ? `<p class="mt-1.5 text-xs text-slate-500 tabular-nums">Chờ hàng đợi ${ms(res.delayMs)}, trọn vòng ${ms(res.wallMs)}</p>` : ''}
+      </div>
+      ${truncated ? `<p class="flex gap-2 rounded-md bg-amber-50 px-3 py-2 text-[13px] leading-5 text-amber-900">${icon('triangle-alert', 'mt-0.5')}<span>Model đã chạm giới hạn ${res.tokenLimit} token nên có thể đếm thiếu. Tăng max_new_tokens trong Cài đặt.</span></p>` : ''}
+    </div>
+    <div class="px-4 h-12 shrink-0 flex items-center gap-2">
+      <h2 class="text-sm font-semibold mr-auto">Kết quả</h2>
+      <button id="clearSel" class="btn-icon" aria-label="Bỏ lọc" title="Bỏ lọc (Esc)">${icon('filter-x')}</button>
+      <button class="btn" data-export="json">${icon('braces')}JSON</button>
+      <button class="btn" data-export="csv">${icon('table')}CSV</button>
+    </div>
+    <ul class="flex-1 min-h-0 overflow-y-auto px-2 pb-2">${groups.map(g => groupRow(g, res)).join('') || `<li class="px-2 py-6 text-center text-[13px] leading-5 text-slate-500">Không tìm thấy sản phẩm nào${res.mode === 'referring' ? ` khớp “${esc(res.query)}”. ${res.source === 'mock' ? 'Demo chỉ hiểu các từ khóa của ảnh mẫu, thử một gợi ý ở trên.' : 'Thử mô tả ngắn hơn: màu, loại bao bì, nhãn hiệu.'}` : '.'}</li>`}</ul>`;
+  drawIcons();
+  renderSelection();
+  document.querySelector('#clusterName')?.focus();
+}
+
+function groupRow(g, res) {
+  const swatch = `<span class="size-2.5 shrink-0 rounded-xs" style="background:${state.colors.get(g.key)}"></span>`;
+  if (state.editing === g.key) return `<li><form data-rename="${esc(g.key)}" class="flex items-center gap-2 px-2 py-1.5">${swatch}
+    <input id="clusterName" class="field h-8 min-w-0" maxlength="80" aria-label="Tên SKU" placeholder="Tên SKU cho ${esc(g.name)}"><button class="btn">Lưu</button></form></li>`;
+  const name = g.kind === 'unknown' ? 'Chưa nhận ra (unknown)' : g.name;
+  const score = res.mode === 'detect_and_embed' ? `<span class="block text-xs text-slate-500 tabular-nums">Độ giống TB ${(g.scoreSum / g.count).toFixed(2)}</span>` : '';
+  return `<li class="flex items-center gap-1">
+    <button data-group="${esc(g.key)}" class="flex-1 min-w-0 flex items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-slate-50 aria-pressed:bg-emerald-50">
+      ${swatch}<span class="min-w-0 flex-1"><span class="block truncate text-[13px] font-medium" title="${esc(name)}">${esc(name)}</span>${score}</span>
+      <span class="text-sm font-semibold tabular-nums">${g.count}</span></button>
+    ${g.kind === 'cluster' ? `<button data-edit="${esc(g.key)}" class="btn-icon" aria-label="Đặt tên SKU cho ${esc(g.name)}" title="Đặt tên và lưu vào gallery">${icon('pencil')}</button>` : ''}</li>`;
+}
+
+function renderSelection() {
+  const res = current(), sel = state.selected;
+  for (const el of $('overlay').children) {
+    const on = sel && res.items[el.dataset.i].key === sel;
+    el.classList.toggle('on', !!on);
+    el.classList.toggle('dim', !!sel && !on);
+  }
+  document.querySelectorAll('[data-group]').forEach(b => b.setAttribute('aria-pressed', b.dataset.group === sel));
+  if ($('clearSel')) $('clearSel').hidden = !sel;
+}
+
+function renderGallery() {
+  const names = Object.keys(gallery);
+  $('galleryCount').textContent = names.length;
+  $('galleryExport').disabled = !names.length;
+  $('galleryList').innerHTML = names.map(n => `<li class="flex items-center gap-2 py-1 text-[13px]"><span class="flex-1 truncate">${esc(n)}</span>
+    <button type="button" class="btn-icon" data-remove="${esc(n)}" aria-label="Xóa ${esc(n)}" title="Xóa">${icon('trash-2')}</button></li>`).join('');
+  renderControls();
+  drawIcons();
+}
+
+/* Tooltip */
+function showTooltip(el) {
+  const res = current(), t = res.items[el.dataset.i], [x1, y1, x2, y2] = t.box;
+  const score = t.score != null ? `<span class="text-white tabular-nums">${t.score.toFixed(4)}</span> (cosine SigLIP 2)` : 'chỉ có ở Kiểm kê SKU';
+  const tip = $('tooltip');
+  tip.innerHTML = `<p class="font-medium text-white break-words">#${t.no} ${esc(t.name)}</p><p>Confidence: ${score}</p><p class="tabular-nums">Kích thước: ${Math.round(x2 - x1)} × ${Math.round(y2 - y1)} px</p>`;
+  tip.hidden = false;
+  const b = el.getBoundingClientRect(), r = tip.getBoundingClientRect();
+  tip.style.left = `${Math.min(innerWidth - r.width - 8, Math.max(8, b.left + b.width / 2 - r.width / 2))}px`;
+  tip.style.top = `${b.top - r.height - 8 > 8 ? b.top - r.height - 8 : Math.min(innerHeight - r.height - 8, b.bottom + 8)}px`;
+}
+const hideTooltip = () => { $('tooltip').hidden = true; };
+
+/* ───────────────────────── Zoom / pan ───────────────────────── */
+const viewport = $('viewport');
+function applyView() {
+  const { s, x, y } = state.view;
+  $('stage').style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+  $('stage').style.setProperty('--k', 1 / s);
+  $('zoomLabel').textContent = `${Math.round(s * 100)}%`;
+  hideTooltip();
+}
+function fit() {
+  if (!state.image) return;
+  const { naturalWidth: w, naturalHeight: h } = state.image.el, { clientWidth: vw, clientHeight: vh } = viewport;
+  const s = Math.min((vw - 24) / w, (vh - 24) / h);
+  state.view = { s, x: (vw - w * s) / 2, y: (vh - h * s) / 2, fitted: true };
+  applyView();
+}
+function zoom(factor, cx = viewport.clientWidth / 2, cy = viewport.clientHeight / 2) {
+  const v = state.view, s = Math.min(8, Math.max(.05, v.s * factor)), k = s / v.s;
+  state.view = { s, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k, fitted: false };
+  applyView();
+}
+viewport.addEventListener('wheel', e => {
+  if (!e.ctrlKey && !matchMedia('(min-width: 1024px)').matches) return;   // màn hình nhỏ: để trang cuộn bình thường
+  e.preventDefault();
+  const r = viewport.getBoundingClientRect();
+  zoom(Math.exp(-e.deltaY * (e.deltaMode ? .05 : .0015)), e.clientX - r.left, e.clientY - r.top);
+}, { passive: false });
+
+let drag = null;
+viewport.addEventListener('pointerdown', e => { if (e.button === 0) drag = { id: e.pointerId, x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y, moved: false }; });
+viewport.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (!(e.buttons & 1)) { drag = null; return; }
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (!drag.moved) {
+    if (Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    viewport.setPointerCapture(e.pointerId);
+    viewport.classList.add('panning');
+  }
+  Object.assign(state.view, { x: drag.vx + dx, y: drag.vy + dy, fitted: false });
+  applyView();
+});
+const endDrag = () => { viewport.classList.remove('panning'); if (!drag?.moved) drag = null; };
+viewport.addEventListener('pointerup', endDrag);
+viewport.addEventListener('pointercancel', () => { endDrag(); drag = null; });
+viewport.addEventListener('click', e => {
+  if (drag?.moved) { drag = null; return; }         // vừa kéo ảnh, không phải bấm chọn
+  const box = e.target.closest('.box');
+  if (box) select(current().items[box.dataset.i].key);
+  else if (state.selected) select(null);
+});
+new ResizeObserver(() => state.view.fitted ? fit() : hideTooltip()).observe(viewport);
+
+$('overlay').addEventListener('pointerover', e => { const b = e.target.closest('.box'); if (b && !drag?.moved) showTooltip(b); });
+$('overlay').addEventListener('pointerout', hideTooltip);
+
+/* ───────────────────────── Sự kiện ───────────────────────── */
+function setMode(mode) {
+  Object.assign(state, { mode, selected: null, editing: null });
+  showError('');
+  renderControls(); renderResults();
+}
+function setSource(source) {
+  if (source === state.source) return;
+  cancelRun();
+  Object.assign(state, { source, results: {}, selected: null, editing: null });
+  state.colors.clear();
+  store.set('source', source);
+  showError('');
+  renderStatus(); renderControls(); renderResults();
+  if (source === 'live') cfg.endpointId && apiKey ? checkHealth() : openDrawer();
+}
+function toggleLayer(btn, apply) {
+  const on = btn.getAttribute('aria-pressed') !== 'true';
+  btn.setAttribute('aria-pressed', on);
+  apply(on);
+}
+const toggleBoxes = () => toggleLayer($('toggleBoxes'), on => { $('overlay').hidden = !on; hideTooltip(); });
+const toggleNumbers = () => toggleLayer($('toggleNumbers'), on => $('overlay').classList.toggle('hide-numbers', !on));
+
+$('sourceTabs').onclick = e => e.target.dataset.source && setSource(e.target.dataset.source);
+$('modeTabs').onclick = e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); };
+$('samples').onclick = e => { const b = e.target.closest('[data-sample]'), s = b && SCENES.find(t => t.id === b.dataset.sample); if (s) loadImage(s.src, s.title, s); };
+$('chips').onclick = e => { if (e.target.dataset.chip) { $('query').value = e.target.dataset.chip; run(); } };
+$('query').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) run(); };
+$('run').onclick = run;
+$('cancel').onclick = cancelRun;
+$('file').onchange = e => { loadFile(e.target.files[0]); e.target.value = ''; };
+$('toggleBoxes').onclick = toggleBoxes;
+$('toggleNumbers').onclick = toggleNumbers;
+$('zoomIn').onclick = () => zoom(1.25);
+$('zoomOut').onclick = () => zoom(.8);
+$('zoomFit').onclick = fit;
+
+$('results').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.id === 'clearSel') select(null);
+  else if (b.dataset.group) select(b.dataset.group);
+  else if (b.dataset.export) exportResult(b.dataset.export);
+  else if (b.dataset.edit) { state.editing = b.dataset.edit; renderResults(); }
+});
+$('results').addEventListener('submit', e => { e.preventDefault(); nameCluster(e.target.dataset.rename, $('clusterName').value); });
+
+let dragDepth = 0;
+const hasFiles = e => e.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', e => { if (hasFiles(e)) { dragDepth++; $('dropHint').hidden = false; } });
+addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; $('dropHint').hidden = true; } });
+addEventListener('dragover', e => hasFiles(e) && e.preventDefault());
+addEventListener('drop', e => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('dropHint').hidden = true; loadFile(e.dataTransfer.files[0]); });
+addEventListener('paste', e => { const f = [...e.clipboardData.files].find(t => t.type.startsWith('image/')); if (f) { e.preventDefault(); loadFile(f); } });
+addEventListener('keydown', e => {
+  if ($('drawer').open || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Escape') { if (state.editing) { state.editing = null; renderResults(); } else if (state.selected) select(null); return; }
+  if (e.target.matches('input')) return;
+  ({ b: toggleBoxes, n: toggleNumbers, 0: fit, '+': () => zoom(1.25), '=': () => zoom(1.25), '-': () => zoom(.8) })[e.key.toLowerCase()]?.();
+});
+
+/* Settings */
+const CFG_NUMBERS = ['maxSide', 'maxNewTokens', 'minSimilarity', 'clusterSim'];
+function openDrawer() {
+  if ($('drawer').open) return;
+  for (const k of ['endpointId', ...CFG_NUMBERS]) $(k).value = cfg[k];
+  $('apiKey').value = apiKey;
+  $('rememberKey').checked = store.get('key') != null;
+  renderStatus(); renderGallery();
+  $('drawer').showModal();
+}
+$('openSettings').onclick = $('status').onclick = openDrawer;
+$('closeSettings').onclick = () => $('drawer').close();
+$('drawer').onclick = e => { if (e.target === $('drawer')) $('drawer').close(); };
+$('toggleKey').onclick = () => {
+  const show = $('apiKey').type === 'password';
+  $('apiKey').type = show ? 'text' : 'password';
+  $('toggleKey').setAttribute('aria-pressed', show);
+  $('toggleKey').innerHTML = icon(show ? 'eye-off' : 'eye');
+  drawIcons();
+};
+$('settings').onsubmit = async e => {
+  e.preventDefault();
+  const raw = $('endpointId').value.trim();
+  cfg.endpointId = (raw.match(/\/v2\/([\w-]+)/)?.[1] ?? raw).replace(/[^\w-]/g, '');
+  for (const k of CFG_NUMBERS) cfg[k] = +$(k).value;
+  $('endpointId').value = cfg.endpointId;
+  apiKey = $('apiKey').value.trim();
+  store.set('cfg', cfg);
+  store.set('key', $('rememberKey').checked && apiKey ? apiKey : null);
+  store.set('key', apiKey || null, 'sessionStorage');
+  showError('');
+  if (!cfg.endpointId || !apiKey) { toast('Đã lưu cài đặt.'); return checkHealth(); }
+  await checkHealth();
+  if (state.health.ok) { $('drawer').close(); toast('Đã lưu. Kết nối RunPod thành công.'); }
+};
+$('galleryList').onclick = e => {
+  const b = e.target.closest('[data-remove]');
+  if (b) { const { [b.dataset.remove]: _, ...rest } = gallery; saveGallery(rest); }
+};
+$('galleryExport').onclick = () => download('shelflens-gallery.json', JSON.stringify(gallery), 'application/json');
+$('galleryFile').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  try {
+    const next = { ...gallery, ...JSON.parse(await file.text()) }, vecs = Object.values(next);
+    const valid = vecs.length && vecs.every(v => Array.isArray(v) && v.length && v.length === vecs[0].length && v.every(Number.isFinite));
+    if (!valid) throw 0;
+    saveGallery(next);
+  } catch { toast('File gallery không hợp lệ. Mọi SKU phải là mảng số có cùng độ dài.'); }
+};
+
+/* ───────────────────────── Khởi động ───────────────────────── */
+SCENES.forEach(buildScene);
+$('samples').innerHTML = SCENES.map(s => `<button data-sample="${s.id}" class="flex items-center gap-2 h-10 pl-1 pr-3 rounded-lg border border-slate-200 text-[13px] font-medium text-slate-700 transition-colors hover:bg-slate-50 aria-pressed:border-emerald-700 aria-pressed:text-emerald-800">
+  <img src="${s.src}" alt="" class="h-8 w-11 rounded object-cover">${s.title}</button>`).join('');
+$('modeTabs').innerHTML = Object.entries(MODES).map(([k, m]) => `<button class="seg px-1 py-1.5" data-mode="${k}"><span class="block text-[13px] font-medium leading-5">${m.label}</span><span class="block text-[11px] leading-4 text-slate-500">${m.sub}</span></button>`).join('');
+renderStatus(); renderGallery(); renderRun(); renderResults();
+loadImage(SCENES[0].src, SCENES[0].title, SCENES[0]).then(() => {
+  if (state.source === 'mock') run();               // demo có kết quả ngay khi mở; Live không tự chạy vì tốn phí GPU
+  else if (cfg.endpointId && apiKey) checkHealth();
+});
+</script>
+</body>
+</html>
