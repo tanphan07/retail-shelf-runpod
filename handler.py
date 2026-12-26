@@ -28,6 +28,7 @@ SIGLIP_REPO = os.environ.get("SIGLIP_MODEL_ID", "google/siglip2-base-patch16-256
 MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
 MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
 GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.72"))
+ENFORCE_EAGER = os.environ.get("VLLM_ENFORCE_EAGER", "1").lower() in {"1", "true", "yes"}
 
 REF_RE = re.compile(
     r"<ref>(.*?)</ref>\s*<box>(.*?)(?:</box>|<ref>|$)",
@@ -106,6 +107,7 @@ def init_models() -> None:
             max_model_len=8192,
             limit_mm_per_prompt={"image": 1},
             enable_prefix_caching=False,
+            enforce_eager=ENFORCE_EAGER,
             trust_remote_code=True,
         )
         vllm_s = round(time.perf_counter() - t0, 2)
@@ -120,6 +122,7 @@ def init_models() -> None:
         BOOT_INFO = {
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
             "wevis_path": wevis_path,
+            "enforce_eager": ENFORCE_EAGER,
             "vllm_boot_s": vllm_s,
             "siglip_boot_s": siglip_s,
             "total_boot_s": round(time.perf_counter() - t_all, 2),
@@ -189,6 +192,21 @@ def _nms_and_ios(boxes: np.ndarray, iou_thr: float = 0.50, ios_thr: float = 0.85
 
 
 @torch.inference_mode()
+def _embed_pil_list(images: list[Image.Image], batch_size: int = 64) -> np.ndarray:
+    if not images:
+        return np.zeros((0, 768), dtype=np.float32)
+    feats = []
+    for i in range(0, len(images), batch_size):
+        inp = SIGLIP_PROC(images=images[i : i + batch_size], return_tensors="pt")
+        pv = inp["pixel_values"].to("cuda", dtype=torch.bfloat16)
+        emb = SIGLIP_MODEL.get_image_features(pixel_values=pv)
+        if not isinstance(emb, torch.Tensor):
+            emb = emb.pooler_output
+        feats.append(F.normalize(emb.float(), dim=-1).cpu().numpy())
+    return np.concatenate(feats, axis=0)
+
+
+@torch.inference_mode()
 def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 64) -> np.ndarray:
     if len(boxes) == 0:
         return np.zeros((0, 768), dtype=np.float32)
@@ -201,13 +219,7 @@ def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 64) -> n
             crops.append(Image.new("RGB", (16, 16)))
         else:
             crops.append(img.crop((cx1, cy1, cx2, cy2)))
-    feats = []
-    for i in range(0, len(crops), batch_size):
-        inp = SIGLIP_PROC(images=crops[i : i + batch_size], return_tensors="pt")
-        pv = inp["pixel_values"].to("cuda", dtype=torch.bfloat16)
-        emb = SIGLIP_MODEL.get_image_features(pixel_values=pv)
-        feats.append(F.normalize(emb.float(), dim=-1).cpu().numpy())
-    return np.concatenate(feats, axis=0)
+    return _embed_pil_list(crops, batch_size=batch_size)
 
 
 def handler(job: dict[str, Any]) -> dict[str, Any]:
@@ -216,6 +228,27 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     t_total = time.perf_counter()
     inp = job.get("input") or {}
     mode = str(inp.get("mode", "detect_all")).lower()
+
+    # Fast SKU enrollment endpoint: embed 1 or multiple reference product photos via SigLIP 2 only
+    if mode == "embed_image":
+        pil_imgs: list[Image.Image] = []
+        if inp.get("images_base64"):
+            for b64 in inp["images_base64"]:
+                pil_imgs.append(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB"))
+        else:
+            pil_imgs.append(_load_image(inp, max_side=1024))
+        t_emb = time.perf_counter()
+        embs = _embed_pil_list(pil_imgs)
+        proto = embs.mean(axis=0)
+        proto = proto / max(float(np.linalg.norm(proto)), 1e-8)
+        return {
+            "num_images": len(pil_imgs),
+            "dim": int(proto.shape[0]),
+            "embedding": np.round(proto, 5).tolist(),
+            "embed_ms": round((time.perf_counter() - t_emb) * 1000.0, 1),
+            "total_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
+            "boot_info": BOOT_INFO,
+        }
     query = str(inp.get("query", "product"))
     max_new_tokens = int(inp.get("max_new_tokens", 3072))
     return_embeddings = bool(inp.get("return_embeddings", mode == "detect_and_embed"))
