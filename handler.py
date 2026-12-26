@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import gc
 import io
 import os
 import re
+import shutil
+import tarfile
 import time
 import traceback
 import urllib.request
@@ -19,13 +22,18 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from PIL import Image
 from qwen_vl_utils.vision_process import process_vision_info
-from transformers import AutoModel, AutoProcessor
+from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 from vllm import LLM, SamplingParams
 
 VOLUME_ROOT = Path("/runpod-volume")
 MODEL_ROOT = Path(os.environ.get("MODEL_ROOT", str(VOLUME_ROOT / "models")))
 WEVIS_REPO = os.environ.get("WEVIS_MODEL_ID", "tencent/WeVisOne-VL-4B")
 EMBED_REPO = os.environ.get("EMBED_MODEL_ID", "Qwen/Qwen3-VL-Embedding-2B")
+EMBED_LORA_URL = os.environ.get(
+    "EMBED_LORA_URL",
+    "https://github.com/tanphan07/retail-shelf-runpod/releases/download/lora-v1/best_lora.tar.gz",
+).strip()
+EMBED_LORA_NAME = os.environ.get("EMBED_LORA_NAME", "qwen3-emb-lora-v1").strip()
 MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
 MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
 EMB_MIN_PIXELS = 4 * 32 * 32
@@ -90,13 +98,80 @@ def _ensure_model(repo_id: str, folder_name: str) -> str:
     return str(target)
 
 
+def _ensure_lora(url: str, folder_name: str) -> str | None:
+    if not url:
+        return None
+    base_root = MODEL_ROOT if VOLUME_ROOT.is_dir() else Path("/tmp/models")
+    target = base_root / folder_name
+    marker = target / ".download_complete"
+
+    def _find_adapter_dir() -> str:
+        if (target / "adapter_config.json").is_file():
+            return str(target)
+        for p in target.rglob("adapter_config.json"):
+            return str(p.parent)
+        raise FileNotFoundError(f"adapter_config.json not found in {target}")
+
+    if marker.is_file():
+        return _find_adapter_dir()
+
+    base_root.mkdir(parents=True, exist_ok=True)
+    lock_dir = base_root / f".{folder_name}.lockdir"
+    waited = 0
+    while True:
+        if marker.is_file():
+            return _find_adapter_dir()
+        try:
+            os.mkdir(lock_dir)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_dir.stat().st_mtime > 300:
+                    lock_dir.rmdir()
+                    continue
+            except OSError:
+                pass
+            time.sleep(1.5)
+            waited += 1.5
+            if waited > 300:
+                break
+    try:
+        if not marker.is_file():
+            print(f"[BOOT] Downloading LoRA {folder_name} from {url} ...", flush=True)
+            t = time.perf_counter()
+            tmp_dir = base_root / f".{folder_name}.tmp"
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tgz = tmp_dir / "lora.tar.gz"
+            req = urllib.request.Request(url, headers={"User-Agent": "RetailShelfWorker/1.0"})
+            with urllib.request.urlopen(req, timeout=180) as r, open(tgz, "wb") as f:
+                shutil.copyfileobj(r, f)
+            with tarfile.open(tgz, "r:gz") as tf:
+                members = [m for m in tf.getmembers() if not m.name.startswith("/") and ".." not in Path(m.name).parts]
+                tf.extractall(tmp_dir, members=members)
+            tgz.unlink(missing_ok=True)
+            if target.exists():
+                shutil.rmtree(target)
+            tmp_dir.rename(target)
+            marker.write_text(f"{url}\n")
+            print(f"[BOOT] Cached LoRA {folder_name} in {time.perf_counter() - t:.1f}s", flush=True)
+    finally:
+        try:
+            lock_dir.rmdir()
+        except OSError:
+            pass
+    return _find_adapter_dir()
+
+
 def init_models() -> None:
-    """Initialize vLLM and Qwen3-VL-Embedding-2B strictly inside __main__."""
+    """Initialize vLLM and Qwen3-VL-Embedding-2B (+ merged retail LoRA) strictly inside __main__."""
     global PROCESSOR, VLLM_ENGINE, EMB_PROC, EMB_MODEL, BOOT_ERROR, BOOT_INFO
     try:
         t_all = time.perf_counter()
         wevis_path = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
         emb_path = _ensure_model(EMBED_REPO, "Qwen3-VL-Embedding-2B")
+        lora_dir = _ensure_lora(EMBED_LORA_URL, EMBED_LORA_NAME)
 
         print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path} (gpu_mem={GPU_MEM_UTIL})", flush=True)
         t0 = time.perf_counter()
@@ -117,10 +192,27 @@ def init_models() -> None:
         vllm_s = round(time.perf_counter() - t0, 2)
         print(f"[BOOT] vLLM ready in {vllm_s}s", flush=True)
 
-        print(f"[BOOT] Loading Qwen3-VL-Embedding-2B from: {emb_path}", flush=True)
+        print(f"[BOOT] Loading Qwen3-VL-Embedding-2B from: {emb_path} (lora={lora_dir})", flush=True)
         t1 = time.perf_counter()
         EMB_PROC = AutoProcessor.from_pretrained(emb_path, padding_side="right")
-        EMB_MODEL = AutoModel.from_pretrained(emb_path, dtype=torch.bfloat16).to("cuda").eval()
+        full_emb = Qwen3VLForConditionalGeneration.from_pretrained(emb_path, dtype=torch.bfloat16)
+        emb_base = full_emb.model
+        del full_emb
+        lora_delta = 0.0
+        if lora_dir:
+            from peft import PeftModel
+
+            w_ref = emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float().clone()
+            emb_base = PeftModel.from_pretrained(emb_base, lora_dir).merge_and_unload()
+            lora_delta = float(
+                (emb_base.language_model.layers[0].self_attn.q_proj.weight.detach().float() - w_ref).abs().max().item()
+            )
+            del w_ref
+            if lora_delta <= 1e-6:
+                raise RuntimeError(f"LoRA merge had zero effect (delta={lora_delta}) from {lora_dir}")
+            print(f"[BOOT] Merged LoRA {EMBED_LORA_NAME} (max_delta={lora_delta:.5f})", flush=True)
+        EMB_MODEL = emb_base.to("cuda").eval()
+        gc.collect()
         emb_s = round(time.perf_counter() - t1, 2)
         print(f"[BOOT] Qwen3-VL-Embedding-2B ready in {emb_s}s", flush=True)
 
@@ -128,6 +220,8 @@ def init_models() -> None:
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
             "wevis_path": wevis_path,
             "embed_model": EMBED_REPO,
+            "embed_lora": EMBED_LORA_NAME if lora_dir else None,
+            "embed_lora_delta": round(lora_delta, 5),
             "embed_dim": EMB_DIM,
             "enforce_eager": ENFORCE_EAGER,
             "vllm_boot_s": vllm_s,

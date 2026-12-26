@@ -7,6 +7,8 @@ RUN pip install --no-cache-dir \
     runpod==2.5.0 \
     qwen-vl-utils==0.0.14 \
     transformers==5.12.1 \
+    peft \
+    accelerate \
     hf-transfer \
     Pillow
 
