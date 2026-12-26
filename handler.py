@@ -1,4 +1,4 @@
-"""RunPod Serverless Worker: WeVisOne-VL-4B (vLLM) + SigLIP 2-Base (BF16) for Retail Shelf Auditing."""
+"""RunPod Serverless Worker: WeVisOne-VL-4B (vLLM) + Qwen3-VL-Embedding-2B (BF16) for Retail Shelf Auditing."""
 
 from __future__ import annotations
 
@@ -18,16 +18,21 @@ import torch
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from PIL import Image
-from transformers import AutoImageProcessor, AutoModel, AutoProcessor
+from qwen_vl_utils.vision_process import process_vision_info
+from transformers import AutoModel, AutoProcessor
 from vllm import LLM, SamplingParams
 
 VOLUME_ROOT = Path("/runpod-volume")
 MODEL_ROOT = Path(os.environ.get("MODEL_ROOT", str(VOLUME_ROOT / "models")))
 WEVIS_REPO = os.environ.get("WEVIS_MODEL_ID", "tencent/WeVisOne-VL-4B")
-SIGLIP_REPO = os.environ.get("SIGLIP_MODEL_ID", "google/siglip2-base-patch16-256")
+EMBED_REPO = os.environ.get("EMBED_MODEL_ID", "Qwen/Qwen3-VL-Embedding-2B")
 MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
 MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
-GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.72"))
+EMB_MIN_PIXELS = 4 * 32 * 32
+EMB_MAX_PIXELS = int(os.environ.get("EMB_MAX_PIXELS", str(256 * 256)))
+EMB_DIM = 2048
+EMB_INSTRUCTION = "Represent the user's input."
+GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.60"))
 ENFORCE_EAGER = os.environ.get("VLLM_ENFORCE_EAGER", "1").lower() in {"1", "true", "yes"}
 
 REF_RE = re.compile(
@@ -37,8 +42,8 @@ REF_RE = re.compile(
 
 PROCESSOR = None
 VLLM_ENGINE = None
-SIGLIP_PROC = None
-SIGLIP_MODEL = None
+EMB_PROC = None
+EMB_MODEL = None
 BOOT_ERROR: str | None = None
 BOOT_INFO: dict[str, Any] = {}
 
@@ -60,7 +65,6 @@ def _ensure_model(repo_id: str, folder_name: str) -> str:
             os.mkdir(lock_dir)
             break
         except FileExistsError:
-            # Break stale lock older than 10 minutes
             try:
                 if time.time() - lock_dir.stat().st_mtime > 600:
                     lock_dir.rmdir()
@@ -87,14 +91,14 @@ def _ensure_model(repo_id: str, folder_name: str) -> str:
 
 
 def init_models() -> None:
-    """Initialize vLLM and SigLIP2 strictly inside __main__ (safe with vLLM spawn multiprocessing)."""
-    global PROCESSOR, VLLM_ENGINE, SIGLIP_PROC, SIGLIP_MODEL, BOOT_ERROR, BOOT_INFO
+    """Initialize vLLM and Qwen3-VL-Embedding-2B strictly inside __main__."""
+    global PROCESSOR, VLLM_ENGINE, EMB_PROC, EMB_MODEL, BOOT_ERROR, BOOT_INFO
     try:
         t_all = time.perf_counter()
         wevis_path = _ensure_model(WEVIS_REPO, "WeVisOne-VL-4B")
-        siglip_path = _ensure_model(SIGLIP_REPO, "siglip2-base-patch16-256")
+        emb_path = _ensure_model(EMBED_REPO, "Qwen3-VL-Embedding-2B")
 
-        print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path}", flush=True)
+        print(f"[BOOT] Loading WeVisOne-VL vLLM from: {wevis_path} (gpu_mem={GPU_MEM_UTIL})", flush=True)
         t0 = time.perf_counter()
         PROCESSOR = AutoProcessor.from_pretrained(
             wevis_path, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, trust_remote_code=True
@@ -113,18 +117,21 @@ def init_models() -> None:
         vllm_s = round(time.perf_counter() - t0, 2)
         print(f"[BOOT] vLLM ready in {vllm_s}s", flush=True)
 
+        print(f"[BOOT] Loading Qwen3-VL-Embedding-2B from: {emb_path}", flush=True)
         t1 = time.perf_counter()
-        SIGLIP_PROC = AutoImageProcessor.from_pretrained(siglip_path)
-        SIGLIP_MODEL = AutoModel.from_pretrained(siglip_path, dtype=torch.bfloat16).to("cuda").eval()
-        siglip_s = round(time.perf_counter() - t1, 2)
-        print(f"[BOOT] SigLIP2 ready in {siglip_s}s", flush=True)
+        EMB_PROC = AutoProcessor.from_pretrained(emb_path, padding_side="right")
+        EMB_MODEL = AutoModel.from_pretrained(emb_path, dtype=torch.bfloat16).to("cuda").eval()
+        emb_s = round(time.perf_counter() - t1, 2)
+        print(f"[BOOT] Qwen3-VL-Embedding-2B ready in {emb_s}s", flush=True)
 
         BOOT_INFO = {
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
             "wevis_path": wevis_path,
+            "embed_model": EMBED_REPO,
+            "embed_dim": EMB_DIM,
             "enforce_eager": ENFORCE_EAGER,
             "vllm_boot_s": vllm_s,
-            "siglip_boot_s": siglip_s,
+            "embed_boot_s": emb_s,
             "total_boot_s": round(time.perf_counter() - t_all, 2),
         }
     except Exception:
@@ -192,34 +199,79 @@ def _nms_and_ios(boxes: np.ndarray, iou_thr: float = 0.50, ios_thr: float = 0.85
 
 
 @torch.inference_mode()
-def _embed_pil_list(images: list[Image.Image], batch_size: int = 64) -> np.ndarray:
+def _embed_pil_list(images: list[Image.Image], batch_size: int = 16) -> np.ndarray:
     if not images:
-        return np.zeros((0, 768), dtype=np.float32)
+        return np.zeros((0, EMB_DIM), dtype=np.float32)
     feats = []
     for i in range(0, len(images), batch_size):
-        inp = SIGLIP_PROC(images=images[i : i + batch_size], return_tensors="pt")
-        pv = inp["pixel_values"].to("cuda", dtype=torch.bfloat16)
-        emb = SIGLIP_MODEL.get_image_features(pixel_values=pv)
-        if not isinstance(emb, torch.Tensor):
-            emb = emb.pooler_output
-        feats.append(F.normalize(emb.float(), dim=-1).cpu().numpy())
+        batch = images[i : i + batch_size]
+        convs = [
+            [
+                {"role": "system", "content": [{"type": "text", "text": EMB_INSTRUCTION}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": im, "min_pixels": EMB_MIN_PIXELS, "max_pixels": EMB_MAX_PIXELS}
+                    ],
+                },
+            ]
+            for im in batch
+        ]
+        texts = [EMB_PROC.apply_chat_template(c, add_generation_prompt=True, tokenize=False) for c in convs]
+        vis_imgs, _ = process_vision_info(convs, image_patch_size=16)
+        inp = EMB_PROC(
+            text=texts,
+            images=vis_imgs,
+            truncation=True,
+            max_length=2048,
+            padding=True,
+            do_resize=False,
+            return_tensors="pt",
+        )
+        inp = {k: v.to("cuda") for k, v in inp.items()}
+        out = EMB_MODEL(**inp)
+        hidden = out.last_hidden_state
+        flipped = inp["attention_mask"].flip(dims=[1])
+        last_pos = inp["attention_mask"].shape[1] - flipped.argmax(dim=1) - 1
+        emb = hidden[torch.arange(hidden.size(0), device=hidden.device), last_pos]
+        feats.append(F.normalize(emb.float(), p=2, dim=-1).cpu().numpy())
     return np.concatenate(feats, axis=0)
 
 
 @torch.inference_mode()
-def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 64) -> np.ndarray:
+def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 16) -> np.ndarray:
     if len(boxes) == 0:
-        return np.zeros((0, 768), dtype=np.float32)
+        return np.zeros((0, EMB_DIM), dtype=np.float32)
     w, h = img.size
     crops = []
     for x1, y1, x2, y2 in boxes:
         cx1, cy1 = max(0, int(round(x1))), max(0, int(round(y1)))
         cx2, cy2 = min(w, int(round(x2))), min(h, int(round(y2)))
         if cx2 - cx1 < 2 or cy2 - cy1 < 2:
-            crops.append(Image.new("RGB", (16, 16)))
+            crops.append(Image.new("RGB", (32, 32), (255, 255, 255)))
         else:
             crops.append(img.crop((cx1, cy1, cx2, cy2)))
     return _embed_pil_list(crops, batch_size=batch_size)
+
+
+def _match_gallery(embs: np.ndarray, gallery: dict[str, Any], min_sim: float) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    dim = embs.shape[1]
+    valid = [(k, v) for k, v in gallery.items() if isinstance(v, list) and len(v) == dim]
+    if not valid or len(embs) == 0:
+        return {}, []
+    sku_names = [k for k, _ in valid]
+    gal_mat = np.asarray([v for _, v in valid], dtype=np.float32)
+    gal_mat /= np.maximum(np.linalg.norm(gal_mat, axis=1, keepdims=True), 1e-8)
+    sims = embs @ gal_mat.T
+    best_idx = np.argmax(sims, axis=1)
+    best_sim = sims[np.arange(len(embs)), best_idx]
+    sku_counts: dict[str, int] = {}
+    labels = []
+    for idx, sc in zip(best_idx, best_sim):
+        lbl = sku_names[int(idx)] if sc >= min_sim else "unknown"
+        labels.append({"sku": lbl, "score": round(float(sc), 4)})
+        sku_counts[lbl] = sku_counts.get(lbl, 0) + 1
+    return sku_counts, labels
 
 
 def handler(job: dict[str, Any]) -> dict[str, Any]:
@@ -229,7 +281,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     inp = job.get("input") or {}
     mode = str(inp.get("mode", "detect_all")).lower()
 
-    # Fast SKU enrollment endpoint: embed 1 or multiple reference product photos via SigLIP 2 only
+    # Fast SKU enrollment endpoint: embed 1 or multiple reference product photos via Qwen3-VL-Embedding-2B
     if mode == "embed_image":
         pil_imgs: list[Image.Image] = []
         if inp.get("images_base64"):
@@ -249,6 +301,31 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             "total_ms": round((time.perf_counter() - t_total) * 1000.0, 1),
             "boot_info": BOOT_INFO,
         }
+
+    # Re-embed pre-detected boxes without re-running WeVisOne-VL detector (used for fast DB migration)
+    if mode == "embed_boxes":
+        img = _load_image(inp, max_side=int(inp.get("max_side", 1600)))
+        w, h = img.size
+        boxes = np.asarray(inp.get("boxes_xyxy") or [], dtype=np.float32).reshape(-1, 4)
+        t_emb = time.perf_counter()
+        embs = _embed_crops(img, boxes)
+        embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
+        result: dict[str, Any] = {
+            "image_size": [w, h],
+            "count": int(len(boxes)),
+            "dim": int(embs.shape[1]),
+            "embed_ms": embed_ms,
+            "embeddings": np.round(embs, 5).tolist(),
+        }
+        gallery = inp.get("gallery")
+        if gallery and len(embs) > 0:
+            sku_counts, labels = _match_gallery(embs, gallery, float(inp.get("min_similarity", 0.65)))
+            result["sku_counts"] = sku_counts
+            result["sku_labels"] = labels
+        result["total_ms"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+        result["boot_info"] = BOOT_INFO
+        return result
+
     query = str(inp.get("query", "product"))
     max_new_tokens = int(inp.get("max_new_tokens", 3072))
     return_embeddings = bool(inp.get("return_embeddings", mode == "detect_and_embed"))
@@ -275,7 +352,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     boxes = _nms_and_ios(_parse_boxes(raw_text, w, h))
     detect_ms = (time.perf_counter() - t_det) * 1000.0
 
-    result: dict[str, Any] = {
+    result = {
         "image_size": [w, h],
         "count": int(len(boxes)),
         "boxes_xyxy": np.round(boxes, 1).tolist(),
@@ -283,26 +360,13 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         "detect_ms": round(detect_ms, 1),
     }
 
-    # Optional Stage-2 SKU embedding & gallery matching
-    gallery = inp.get("gallery")  # optional: {"sku_name": [float, ...], ...}
+    gallery = inp.get("gallery")
     if return_embeddings or gallery:
         t_emb = time.perf_counter()
         embs = _embed_crops(img, boxes)
         result["embed_ms"] = round((time.perf_counter() - t_emb) * 1000.0, 1)
         if gallery and len(embs) > 0:
-            sku_names = list(gallery.keys())
-            gal_mat = np.asarray([gallery[k] for k in sku_names], dtype=np.float32)
-            gal_mat /= np.maximum(np.linalg.norm(gal_mat, axis=1, keepdims=True), 1e-8)
-            sims = embs @ gal_mat.T
-            best_idx = np.argmax(sims, axis=1)
-            best_sim = sims[np.arange(len(embs)), best_idx]
-            min_sim = float(inp.get("min_similarity", 0.55))
-            sku_counts: dict[str, int] = {}
-            labels = []
-            for idx, sc in zip(best_idx, best_sim):
-                lbl = sku_names[int(idx)] if sc >= min_sim else "unknown"
-                labels.append({"sku": lbl, "score": round(float(sc), 4)})
-                sku_counts[lbl] = sku_counts.get(lbl, 0) + 1
+            sku_counts, labels = _match_gallery(embs, gallery, float(inp.get("min_similarity", 0.65)))
             result["sku_counts"] = sku_counts
             result["sku_labels"] = labels
         if return_embeddings:

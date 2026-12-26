@@ -3,6 +3,9 @@ name: Build and Push RunPod Worker Image
 on:
   push:
     branches: [main]
+    paths:
+      - Dockerfile
+      - handler.py
   workflow_dispatch:
 
 permissions:
