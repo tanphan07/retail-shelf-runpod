@@ -34,13 +34,14 @@ WEVIS_REPO = os.environ.get("WEVIS_MODEL_ID", "tencent/WeVisOne-VL-4B")
 EMBED_REPO = os.environ.get("EMBED_MODEL_ID", "Qwen/Qwen3-VL-Embedding-2B")
 EMBED_LORA_URL = os.environ.get(
     "EMBED_LORA_URL",
-    "https://github.com/tanphan07/retail-shelf-runpod/releases/download/lora-v1/best_lora.tar.gz",
+    "https://github.com/tanphan07/retail-shelf-runpod/releases/download/lora-v2/best_lora.tar.gz",
 ).strip()
-EMBED_LORA_NAME = os.environ.get("EMBED_LORA_NAME", "qwen3-emb-lora-v1").strip()
+EMBED_LORA_NAME = os.environ.get("EMBED_LORA_NAME", "qwen3-emb-lora-v2").strip()
 MAX_PIXELS = int(os.environ.get("MAX_PIXELS", str(1280 * 1280)))
 MIN_PIXELS = int(os.environ.get("MIN_PIXELS", str(16 * 32 * 32)))
 EMB_MIN_PIXELS = 4 * 32 * 32
-EMB_MAX_PIXELS = int(os.environ.get("EMB_MAX_PIXELS", str(256 * 256)))
+EMB_MAX_PIXELS = int(os.environ.get("EMB_MAX_PIXELS", str(384 * 384)))
+EMB_BATCH_SIZE = int(os.environ.get("EMB_BATCH_SIZE", "8"))
 EMB_DIM = 2048
 EMB_INSTRUCTION = "Represent the user's input."
 GPU_MEM_UTIL = float(os.environ.get("VLLM_GPU_MEM_UTIL", "0.60"))
@@ -389,6 +390,7 @@ def init_models() -> None:
             "embed_source": embed_source,
             "embed_lora_delta": round(lora_delta, 5),
             "embed_dim": EMB_DIM,
+            "emb_max_pixels": EMB_MAX_PIXELS,
             "enforce_eager": ENFORCE_EAGER,
             "max_model_len": MAX_MODEL_LEN,
             "vllm_boot_s": vllm_s,
@@ -462,7 +464,7 @@ def _nms_and_ios(boxes: np.ndarray, iou_thr: float = 0.50, ios_thr: float = 0.85
 
 
 @torch.inference_mode()
-def _embed_pil_list(images: list[Image.Image], batch_size: int = 16) -> np.ndarray:
+def _embed_pil_list(images: list[Image.Image], batch_size: int = EMB_BATCH_SIZE) -> np.ndarray:
     if not images:
         return np.zeros((0, EMB_DIM), dtype=np.float32)
     feats = []
@@ -502,7 +504,7 @@ def _embed_pil_list(images: list[Image.Image], batch_size: int = 16) -> np.ndarr
 
 
 @torch.inference_mode()
-def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = 16) -> np.ndarray:
+def _embed_crops(img: Image.Image, boxes: np.ndarray, batch_size: int = EMB_BATCH_SIZE) -> np.ndarray:
     if len(boxes) == 0:
         return np.zeros((0, EMB_DIM), dtype=np.float32)
     w, h = img.size
@@ -567,7 +569,8 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
 
     # Re-embed pre-detected boxes without re-running WeVisOne-VL detector (used for fast DB migration)
     if mode == "embed_boxes":
-        img = _load_image(inp, max_side=int(inp.get("max_side", 1600)))
+        crop_max_side = int(inp.get("crop_max_side", inp.get("max_side", 4096)))
+        img = _load_image(inp, max_side=crop_max_side)
         w, h = img.size
         boxes = np.asarray(inp.get("boxes_xyxy") or [], dtype=np.float32).reshape(-1, 4)
         t_emb = time.perf_counter()
@@ -593,20 +596,28 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     max_new_tokens = int(inp.get("max_new_tokens", 3072))
     return_embeddings = bool(inp.get("return_embeddings", mode == "detect_and_embed"))
 
-    img = _load_image(inp, max_side=int(inp.get("max_side", 1600)))
-    w, h = img.size
+    # Tách độ phân giải Detect (<=1600px, nhanh & nhẹ token) vs Crop (<=4096px 4K sắc nét cho Embedder!)
+    crop_max_side = int(inp.get("crop_max_side", inp.get("max_side", 4096)))
+    det_max_side = int(inp.get("detect_max_side", 1600))
+    orig_img = _load_image(inp, max_side=crop_max_side)
+    w, h = orig_img.size
+    if max(w, h) > det_max_side:
+        det_img = orig_img.copy()
+        det_img.thumbnail((det_max_side, det_max_side), Image.Resampling.LANCZOS)
+    else:
+        det_img = orig_img
 
     prompt_text = _build_prompt(mode, query)
     messages = [
         {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt_text}]},
+        {"role": "user", "content": [{"type": "image", "image": det_img}, {"type": "text", "text": prompt_text}]},
     ]
     chat_prompt = PROCESSOR.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
     t_det = time.perf_counter()
     sampling = SamplingParams(temperature=0.0, max_tokens=max_new_tokens, repetition_penalty=1.05)
     outputs = VLLM_ENGINE.generate(
-        [{"prompt": chat_prompt, "multi_modal_data": {"image": img}}],
+        [{"prompt": chat_prompt, "multi_modal_data": {"image": det_img}}],
         sampling_params=sampling,
         use_tqdm=False,
     )
@@ -617,6 +628,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
 
     result = {
         "image_size": [w, h],
+        "detect_size": list(det_img.size),
         "count": int(len(boxes)),
         "boxes_xyxy": np.round(boxes, 1).tolist(),
         "output_tokens": int(n_tokens),
@@ -626,7 +638,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
     gallery = inp.get("gallery")
     if return_embeddings or gallery:
         t_emb = time.perf_counter()
-        embs = _embed_crops(img, boxes)
+        embs = _embed_crops(orig_img, boxes)
         result["embed_ms"] = round((time.perf_counter() - t_emb) * 1000.0, 1)
         if gallery and len(embs) > 0:
             sku_counts, labels = _match_gallery(embs, gallery, float(inp.get("min_similarity", 0.65)))
